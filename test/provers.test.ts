@@ -47,6 +47,9 @@ describe("provers", () => {
     let n = 0;
     const fetchImpl: typeof fetch = (async (input: any, init?: RequestInit) => {
       const url = String(input);
+      if (url.endsWith("/v1/models")) {
+        return new Response(JSON.stringify({ data: [{ id: "mock-model", recommended: true, live_workers: 1 }] }), { status: 200 });
+      }
       if (url.endsWith("/v1/pow-challenge")) {
         n++;
         return new Response(JSON.stringify({ challenge: "pow-" + n, bits: 3 }), { status: 200 });
@@ -111,6 +114,9 @@ describe("provers", () => {
     expect(off.results.every((r) => !r.ok && r.busy)).toBe(true);
 
     const junk: typeof fetch = (async (input: any) => {
+      if (String(input).endsWith("/v1/models")) {
+        return new Response(JSON.stringify({ data: [{ id: "mock-model", recommended: true, live_workers: 1 }] }), { status: 200 });
+      }
       if (String(input).endsWith("/v1/pow-challenge")) {
         return new Response(JSON.stringify({ challenge: "c", bits: 0 }), { status: 200 });
       }
@@ -134,6 +140,9 @@ describe("provers", () => {
     const input = { questions: ["q"], answers: ["a"], timing: [{ edits: 4, durationMs: 1000 }] };
     let calls = 0;
     const fetchImpl: typeof fetch = (async (url: any) => {
+      if (String(url).endsWith("/v1/models")) {
+        return new Response(JSON.stringify({ data: [{ id: "mock-model", recommended: true, live_workers: 1 }] }), { status: 200 });
+      }
       if (String(url).endsWith("/v1/pow-challenge")) {
         calls++;
         if (calls === 1) throw new Error("down");

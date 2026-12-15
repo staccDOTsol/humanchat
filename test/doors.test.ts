@@ -110,7 +110,7 @@ describe("doors page markup and routes", () => {
 
   it("keeps the exact landing headline and adds no doors controls there", () => {
     expect(html).toContain("Humans chat with humans.");
-    expect(html).toContain("Every human here was vouched for.");
+    expect(html).toContain("A vouch puts someone else's standing on the line for you.");
     const landing = html.slice(html.indexOf('id="view-landing"'), html.indexOf('id="view-join"'));
     expect(landing).not.toContain("/doors");
     expect(landing).not.toContain("nav-doors");
