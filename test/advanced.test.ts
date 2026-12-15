@@ -170,7 +170,7 @@ describe("GET /api/advanced", () => {
   it("landing HTML keeps the exact headline and contains no advanced labels", () => {
     const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
     expect(html).toContain("Humans chat with humans.");
-    expect(html).toContain("Every human here was vouched for.");
+    expect(html).toContain("A vouch puts someone else's standing on the line for you.");
     const lower = html.toLowerCase();
     for (const label of ["fork", "balance", "vouches", "slashes", "swaps", "mining"]) {
       expect(lower).not.toContain(label);

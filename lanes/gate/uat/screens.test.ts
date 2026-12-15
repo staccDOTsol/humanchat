@@ -3,7 +3,10 @@ import { chromium, type Browser, type BrowserContext, type Page } from "playwrig
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { startTestWorker, freePort, type TestWorker } from "../test/support/worker";
+
+const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 import { startFakeProver, type FakeProver } from "../test/support/prover";
 import { startHeaderProxy, type HeaderProxy } from "../test/support/proxy";
 
@@ -19,8 +22,20 @@ let context2: BrowserContext;
 async function findChromium(): Promise<string> {
   const envPath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE;
   if (envPath) return envPath;
+  const systemChrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+  try {
+    await fs.access(systemChrome);
+    return systemChrome;
+  } catch {
+    /* fall through */
+  }
   const cache = path.join(os.homedir(), "Library", "Caches", "ms-playwright");
-  const dirs = (await fs.readdir(cache)).filter((d) => d.startsWith("chromium-")).sort().reverse();
+  let dirs: string[];
+  try {
+    dirs = (await fs.readdir(cache)).filter((d) => d.startsWith("chromium-")).sort().reverse();
+  } catch {
+    dirs = [];
+  }
   for (const dir of dirs) {
     const root = path.join(cache, dir);
     const entries = await fs.readdir(root, { recursive: true, withFileTypes: true });
@@ -31,7 +46,15 @@ async function findChromium(): Promise<string> {
       if (/Contents\/MacOS\//.test(full) || full.includes("headless_shell")) return full;
     }
   }
-  throw new Error("No cached Chromium found under " + cache);
+  throw new Error("No Chromium found (set PLAYWRIGHT_CHROMIUM_EXECUTABLE or install Playwright browser)");
+}
+
+async function typeVaried(page: Page, text: string): Promise<void> {
+  const delays = [42, 96, 61, 123, 74, 52, 108, 66, 88, 49, 117, 70];
+  for (let i = 0; i < text.length; i++) {
+    await page.keyboard.type(text[i]!);
+    await page.waitForTimeout(delays[i % delays.length]!);
+  }
 }
 
 async function setupKnownBugShims(page: Page): Promise<void> {
@@ -165,7 +188,7 @@ async function typeInterviewAnswers(page: Page) {
     }, i, { timeout: 12000 });
     const answer = page.locator('[data-testid="interview-answer"]');
     await answer.click();
-    await answer.pressSequentially("I had toast and tea.", { delay: 70 });
+    await typeVaried(page, "I had toast and tea.");
     await page.locator('[data-testid="interview-send-btn"]').click();
     if (i < 3) {
       await page.waitForFunction((next) => {
@@ -191,6 +214,21 @@ async function typeInterviewAnswers(page: Page) {
     });
     throw new Error("interview did not reach /chat: " + JSON.stringify(info));
   }
+}
+
+async function waitForHumanStatus(page: Page, status: string, timeoutMs: number) {
+  const deadline = Date.now() + timeoutMs;
+  let last = "";
+  while (Date.now() < deadline) {
+    last = await page.evaluate(async () => {
+      const res = await fetch("/api/me", { credentials: "same-origin" });
+      const data: any = await res.json();
+      return (data && data.human && data.human.status) || "";
+    });
+    if (last === status) return;
+    await page.waitForTimeout(400);
+  }
+  throw new Error(`timed out waiting for status ${status}; last=${last}`);
 }
 
 async function waitChatReady(page: Page) {
@@ -228,7 +266,12 @@ describe("humanchat UAT screens in a 375px dark browser", () => {
     prover = await startFakeProver({ delaysMs: [150, 500, 900], scores: [90, 90, 90] });
     const proxyPort = await freePort();
     const proxyOrigin = `http://localhost:${proxyPort}`;
-    worker = await startTestWorker({ proverUrl: prover.url, disputeSeconds: 1, origin: proxyOrigin });
+    worker = await startTestWorker({
+      root: PROJECT_ROOT,
+      proverUrl: prover.url,
+      disputeSeconds: 30,
+      origin: proxyOrigin,
+    });
     proxy = await startHeaderProxy(worker.port, proxyPort);
     browser = await chromium.launch({
       executablePath,
@@ -246,10 +289,7 @@ describe("humanchat UAT screens in a 375px dark browser", () => {
     await worker?.stop();
   });
 
-  // Known product bug: public/index.html lacks id="interview-step" while public/app.js
-  // calls el("interview-step"). The walk above injects the missing id through a test-only
-  // HTML shim; this expected-fail keeps the underlying missing id visible in the suite.
-  it.fails("index.html exposes id=\"interview-step\" required by app.js (known product bug)", async () => {
+  it("index.html exposes id=\"interview-step\" required by app.js", async () => {
     const res = await fetch(worker.origin + "/");
     expect(res.status).toBe(200);
     const html = await res.text();
@@ -265,10 +305,11 @@ describe("humanchat UAT screens in a 375px dark browser", () => {
     // Landing
     await page.goto(worker.origin + "/", { waitUntil: "domcontentloaded" });
     const landingText = await assertScreen(page, "landing");
-    expect(landingText.toLowerCase()).toContain("every human here was vouched for");
     expect(landingText.toLowerCase()).toContain("humans chat with humans");
+    expect(landingText.toLowerCase()).toContain("a vouch puts someone else's standing on the line");
     const landingLine = await tidText(page, "landing-line");
-    expect(landingLine.toLowerCase()).toContain("every human here was vouched for");
+    expect(landingLine.toLowerCase()).toContain("humans chat with humans");
+    expect(landingLine.toLowerCase()).toContain("a vouch puts someone else's standing on the line");
     await page.locator('[data-testid="landing-login-btn"]').click();
     await page.waitForURL(worker.origin + "/login");
 
@@ -320,14 +361,14 @@ describe("humanchat UAT screens in a 375px dark browser", () => {
     expect(await markupMsg.locator('[data-testid="chat-message-text"]').textContent()).toBe("<b>hi</b>");
     expect(await page.locator('[data-testid="chat-message-text"] b').count()).toBe(0);
 
-    // Wait for promotion, then reload so the profile enables proven-only controls.
-    await page.waitForFunction(async () => {
-      const res = await fetch("/api/me", { credentials: "same-origin" });
-      const data: any = await res.json();
-      return !!(data && data.human && data.human.status === "proven");
-    }, null, { timeout: 12000 });
-    await page.reload({ waitUntil: "domcontentloaded" });
+    // Wait for promotion (/api/me runs processDue), then re-enter chat so applyProfile enables proven controls.
+    await waitForHumanStatus(page, "proven", 45000);
+    await page.goto(worker.origin + "/chat", { waitUntil: "domcontentloaded" });
     await waitChatReady(page);
+    await page.waitForFunction(() => {
+      const b = (globalThis as any).document.querySelector('[data-testid="chat-presale-btn"]');
+      return !!b && !b.disabled;
+    }, null, { timeout: 10000 });
     await assertScreen(page, "chat");
     expect(await tidText(page, "chat-standing")).toBe("1000");
 
@@ -418,10 +459,10 @@ describe("humanchat UAT screens in a 375px dark browser", () => {
     await waitChatReady(page2);
     await assertScreen(page2, "chat");
 
-    // Founder's false flag cost 5 standing, visible after refresh.
+    // Vouch stake (25) and a cleared false flag (−5) are both reflected after refresh.
     await page.reload({ waitUntil: "domcontentloaded" });
     await waitChatReady(page);
-    expect(await tidText(page, "chat-standing")).toBe("995");
+    expect(await tidText(page, "chat-standing")).toBe("970");
 
     // Second human sends another message; founder flags again.
     await sendChat(page2, "back again");

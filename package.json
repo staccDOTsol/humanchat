@@ -6,6 +6,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:desktop": "node --test apps/desktop/test/unit.test.js",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy"
   },

@@ -11,7 +11,7 @@ import { startHeaderProxy, type HeaderProxy } from "../test/support/proxy";
 const JARGON = /\b(fork|coin|coins|mining|miner|miners|hash|hashes|block|blocks|token|tokens|wallet|wallets|sol|usdc|qwencoin|x402|gas|chain|chains|crypto|balance|balances|price|prices)\b|\$/i;
 const WEBSITE_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
-  "../../humanchat-apps/website",
+  "../../..",
 );
 
 let worker: TestWorker;
@@ -23,8 +23,20 @@ const contexts: BrowserContext[] = [];
 async function findChromium(): Promise<string> {
   const envPath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE;
   if (envPath) return envPath;
+  const systemChrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+  try {
+    await fs.access(systemChrome);
+    return systemChrome;
+  } catch {
+    /* fall through */
+  }
   const cache = path.join(os.homedir(), "Library", "Caches", "ms-playwright");
-  const dirs = (await fs.readdir(cache)).filter((d) => d.startsWith("chromium-")).sort().reverse();
+  let dirs: string[];
+  try {
+    dirs = (await fs.readdir(cache)).filter((d) => d.startsWith("chromium-")).sort().reverse();
+  } catch {
+    dirs = [];
+  }
   for (const dir of dirs) {
     const root = path.join(cache, dir);
     const entries = await fs.readdir(root, { recursive: true, withFileTypes: true });
@@ -35,7 +47,7 @@ async function findChromium(): Promise<string> {
       if (/Contents\/MacOS\//.test(full) || full.includes("headless_shell")) return full;
     }
   }
-  throw new Error("No cached Chromium found under " + cache);
+  throw new Error("No Chromium found (set PLAYWRIGHT_CHROMIUM_EXECUTABLE or install Playwright browser)");
 }
 
 async function setupKnownBugShims(page: Page): Promise<void> {

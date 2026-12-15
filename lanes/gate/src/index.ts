@@ -249,7 +249,12 @@ export class Ledger implements DurableObject {
         case "GET /api/me": {
           const sess = await this.sessionFrom(request, store, now);
           if (!sess) return fail("auth", 401);
-          return json({ ok: true, human: publicHuman(store, sess.human, sess, now) });
+          if (sess.human.status !== "disputed") {
+            store.processDue(now);
+            this.flushKicks(store);
+          }
+          const human = store.human(sess.human.id) ?? sess.human;
+          return json({ ok: true, human: publicHuman(store, human, sess, now) });
         }
         case "POST /api/join/options": {
           const code = typeof body.code === "string" ? body.code.trim() : "";

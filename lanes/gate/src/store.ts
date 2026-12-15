@@ -753,10 +753,14 @@ export class Store {
         this.failInterview(iv, "timeout", now);
       }
     }
-    const dueDisputes = this.db.all<{ id: string }>(
-      "SELECT id FROM disputes WHERE status = 'open' AND deadline_at <= ?", now,
+    const dueDisputes = this.db.all<{ id: string; target_id: string }>(
+      "SELECT id, target_id FROM disputes WHERE status = 'open' AND deadline_at <= ?", now,
     );
-    for (const d of dueDisputes) this.resolveDispute(d.id, false, now);
+    for (const d of dueDisputes) {
+      const iv = this.latestActiveInterview(d.target_id);
+      if (iv && iv.code_hash === "dispute:" + d.id) continue;
+      this.resolveDispute(d.id, false, now);
+    }
     const dueProbation = this.db.all<{ id: string }>(
       "SELECT id FROM humans WHERE status = 'probation' AND admitted_at IS NOT NULL AND admitted_at + ? <= ?",
       this.cfg.disputeSeconds * 1000, now,
