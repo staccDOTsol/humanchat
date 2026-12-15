@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  var views = ["loading", "landing", "join", "login", "interview", "dispute", "chat", "gone"];
+  var views = ["loading", "landing", "join", "login", "interview", "dispute", "chat", "feed", "doors", "gone"];
   var me = null;
   var joinCode = "";
   var chatWs = null;
@@ -9,7 +9,6 @@
   var chatRoom = "lounge";
   var chatPrev = "";
   var chatAwaiting = false;
-  var chatForksLoaded = false;
   var interviewWs = null;
   var interviewPrev = "";
   var interviewDeadlineLocal = 0;
@@ -17,7 +16,28 @@
   var interviewQuestionIndex = 0;
   var interviewQuestionNonce = "";
   var interviewSeq = 0;
+  var interviewFinished = false;
+  var interviewReconnects = 0;
   var interviewRetryBusy = false;
+  var FEED_PRESET_KEY = "humanchat.feedPreset";
+  var FEED_PRESETS = [
+    { value: "default", label: "Default" },
+    { value: "newest", label: "Newest" },
+    { value: "closest", label: "Closest" },
+    { value: "standing", label: "Standing" },
+    { value: "any", label: "Any distance" },
+    { value: "all", label: "All posts" },
+    { value: "hot", label: "Hot" },
+    { value: "new", label: "New" }
+  ];
+  var FEED_ALLOWED_MIMES = [
+    "text/plain", "image/png", "image/jpeg", "image/webp",
+    "image/gif", "audio/mpeg", "audio/ogg", "application/json"
+  ];
+  var FEED_MAX_PART_BYTES = 64 * 1024;
+  var FEED_MAX_POST_BYTES = 128 * 1024;
+  var feedAttachments = [];
+  var feedPreset = readStoredFeedPreset();
 
   function el(id) { return document.getElementById(id); }
 
@@ -251,6 +271,28 @@
     circle.style.strokeDashoffset = String(length * (1 - rem / total));
   }
 
+  function updateInterviewCount() {
+    var input = el("interview-answer");
+    var count = el("interview-count");
+    if (input && count) count.textContent = String(input.value.length) + " / 280";
+  }
+
+  function updateInterviewProgress(index) {
+    var bars = document.querySelectorAll(".progress-dots span");
+    for (var i = 0; i < bars.length; i++) {
+      if (i <= index) bars[i].classList.add("is-done");
+      else bars[i].classList.remove("is-done");
+    }
+  }
+
+  function autoGrow(node, maxHeight) {
+    if (!node) return;
+    node.style.height = "auto";
+    if (node.scrollHeight > 0) {
+      node.style.height = Math.min(node.scrollHeight, maxHeight) + "px";
+    }
+  }
+
   function startInterviewTimer() {
     stopInterviewTimer();
     interviewDeadlineLocal = Date.now() + 45000;
@@ -283,6 +325,8 @@
     var input = el("interview-answer");
     input.value = "";
     input.disabled = false;
+    input.style.height = "";
+    updateInterviewCount();
     el("interview-send").hidden = false;
     el("interview-send").disabled = false;
     el("interview-send").textContent = interviewQuestionIndex === 2 ? "Finish" : "Send answer";
@@ -299,14 +343,24 @@
       var data;
       try { data = JSON.parse(ev.data); } catch (e) { return; }
       if (data.type === "question") {
+        interviewFinished = false;
+        interviewReconnects = 0;
+        var keepAnswer = interviewQuestionIndex === data.index ? el("interview-answer").value : "";
         interviewQuestionIndex = data.index;
         interviewQuestionNonce = data.nonce || "";
         interviewSeq = Number.isInteger(data.seq) ? data.seq : 0;
-        el("interview-step").textContent = String(data.index + 1) + " / 3";
+        var step = el("interview-step") || document.querySelector('[data-testid="interview-step"]');
+        if (step) step.textContent = String(data.index + 1) + " / 3";
+        updateInterviewProgress(data.index);
         el("interview-question").textContent = data.question;
         setMsg("interview-status", "Type your answer.");
         el("interview-retry").hidden = true;
         resetInterviewEditor();
+        if (keepAnswer) {
+          el("interview-answer").value = keepAnswer;
+          interviewPrev = keepAnswer;
+          updateInterviewCount();
+        }
         startInterviewTimer();
         try { el("interview-answer").focus({ preventScroll: true }); } catch (e) {}
       } else if (data.type === "scoring") {
@@ -322,6 +376,7 @@
           dot.classList.add(data.state);
         }
       } else if (data.type === "done") {
+        interviewFinished = true;
         stopInterviewTimer();
         if (data.admitted) {
           setMsg("interview-status", "You are in.");
@@ -349,13 +404,41 @@
     ws.onclose = function () {
       if (interviewWs !== ws) return;
       interviewWs = null;
+      var q = el("interview-question");
+      if (q && q.textContent === "Get ready.") {
+        setMsg("interview-status", "Could not start. Try again.", true);
+        var retry = el("interview-retry");
+        if (retry) retry.hidden = false;
+        return;
+      }
+      if (interviewFinished) return;
+      if (q && q.textContent && q.textContent !== "Get ready.") {
+        interviewReconnects += 1;
+        if (interviewReconnects > 2) {
+          setMsg("interview-status", "Connection lost. Try again.", true);
+          var retryLost = el("interview-retry");
+          if (retryLost) retryLost.hidden = false;
+          return;
+        }
+        setMsg("interview-status", "Connection lost. Reconnecting...", true);
+        connectInterview();
+      }
     };
     ws.onerror = function () {};
   }
 
   function startInterview() {
     show("interview");
+    updateInterviewProgress(0);
+    updateInterviewCount();
     el("interview-question").textContent = "Get ready.";
+    interviewFinished = false;
+    interviewReconnects = 0;
+    el("interview-answer").value = "";
+    interviewPrev = "";
+    interviewQuestionIndex = -1;
+    interviewQuestionNonce = "";
+    interviewSeq = 0;
     el("interview-answer").disabled = true;
     el("interview-send").disabled = true;
     el("interview-retry").hidden = true;
@@ -461,19 +544,47 @@
     if (chatWs) { try { chatWs.close(); } catch (e) {} chatWs = null; }
   }
 
+  function shortTime(at) {
+    if (!at) return "";
+    try {
+      return new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    } catch (e) {
+      return "";
+    }
+  }
+
+  function setEmptyState(empty) {
+    var node = el("chat-empty");
+    if (node) node.hidden = !empty;
+  }
+
   function appendMessage(msg) {
     var list = el("chat-messages");
+    setEmptyState(false);
+    var own = !!(me && msg.author === me.id);
     var li = document.createElement("li");
-    li.className = "msg";
+    li.className = own ? "msg own" : "msg";
     li.setAttribute("data-testid", "chat-message");
     li.setAttribute("data-message-id", String(msg.id));
     var top = document.createElement("div");
     top.className = "msg-top";
+    var avatar = document.createElement("span");
+    avatar.className = "msg-avatar";
+    avatar.setAttribute("aria-hidden", "true");
+    avatar.textContent = String(msg.name || "?").trim().charAt(0) || "?";
+    top.appendChild(avatar);
     var name = document.createElement("span");
     name.className = "msg-name";
     name.setAttribute("data-testid", "chat-message-name");
     name.textContent = msg.name;
     top.appendChild(name);
+    var timeText = shortTime(msg.at);
+    if (timeText) {
+      var time = document.createElement("span");
+      time.className = "msg-time";
+      time.textContent = timeText;
+      top.appendChild(time);
+    }
     if (me && me.status === "proven" && msg.author !== me.id) {
       var flag = document.createElement("button");
       flag.type = "button";
@@ -505,58 +616,8 @@
   function renderMessages(list) {
     var container = el("chat-messages");
     while (container.firstChild) container.removeChild(container.firstChild);
+    setEmptyState(!list || list.length === 0);
     for (var i = 0; i < list.length; i++) appendMessage(list[i]);
-  }
-
-  function renderForks(forks) {
-    var list = el("chat-forks-list");
-    if (!list) return;
-    while (list.firstChild) list.removeChild(list.firstChild);
-    if (!forks || !forks.length) {
-      setMsg("chat-forks-status", "No public forks yet.");
-      return;
-    }
-    setMsg("chat-forks-status", "");
-    for (var i = 0; i < forks.length; i++) {
-      var fork = forks[i] || {};
-      var li = document.createElement("li");
-      li.className = "fork-item";
-      var commitment = document.createElement("span");
-      commitment.className = "fork-commitment";
-      commitment.textContent = String(fork.commitment || "");
-      var meta = document.createElement("span");
-      meta.className = "fork-meta";
-      meta.textContent = String(fork.created || "") + " · " + String(fork.status || "");
-      li.appendChild(commitment);
-      li.appendChild(meta);
-      list.appendChild(li);
-    }
-  }
-
-  function loadForks() {
-    if (chatForksLoaded) return;
-    chatForksLoaded = true;
-    setMsg("chat-forks-status", "Loading...");
-    fetch("/forks.json", { credentials: "same-origin" }).then(function (res) {
-      if (!res.ok) throw new Error("error");
-      return res.json();
-    }).then(function (data) {
-      var forks = Array.isArray(data) ? data : (data && Array.isArray(data.forks) ? data.forks : []);
-      renderForks(forks);
-    }).catch(function () {
-      chatForksLoaded = false;
-      setMsg("chat-forks-status", "Could not load public forks.", true);
-    });
-  }
-
-  function setMoreOpen(open) {
-    var btn = el("chat-more");
-    var panel = el("chat-more-panel");
-    if (!btn || !panel) return;
-    btn.setAttribute("aria-expanded", open ? "true" : "false");
-    if (open) panel.removeAttribute("hidden");
-    else panel.setAttribute("hidden", "");
-    if (open) loadForks();
   }
 
   function applyProfile(human) {
@@ -566,6 +627,7 @@
     el("chat-standing").textContent = String(human.standing);
     el("chat-presale-state").textContent = human.presaleHeld ? "1 spot held" : "No spot held";
     el("chat-presale").textContent = human.presaleHeld ? "Release spot" : "Hold my spot";
+    setDoorsNav(human.status === "proven");
     var vouchBtn = el("chat-vouch");
     if (human.status !== "proven") {
       vouchBtn.disabled = true;
@@ -595,6 +657,121 @@
       applyProfile(data.human);
       return data.human;
     }).catch(function () { return null; });
+  }
+
+  function setDoorsNav(proven) {
+    var actions = el("chat-actions");
+    if (!actions) return;
+    var existing = actions.querySelector('[data-testid="nav-doors"]');
+    if (proven) {
+      if (existing) return;
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "secondary nav-doors";
+      btn.setAttribute("data-testid", "nav-doors");
+      btn.textContent = "Doors";
+      btn.addEventListener("click", function () { location.href = "/doors"; });
+      actions.insertBefore(btn, actions.firstChild);
+    } else if (existing && existing.parentNode) {
+      existing.parentNode.removeChild(existing);
+    }
+  }
+
+  function cloneTemplate(id) {
+    var tpl = el(id);
+    if (!tpl || !tpl.content) return null;
+    return tpl.content.cloneNode(true);
+  }
+
+  function setDoorPresaleState(held) {
+    var status = el("doors-presale-status");
+    if (status) status.textContent = held ? "1 spot held" : "No spot held";
+  }
+
+  function requestTicket(audience, btn) {
+    if (btn) btn.disabled = true;
+    setMsg("doors-error", "");
+    api("/api/ticket", { audience: audience }).then(function (data) {
+      if (btn) btn.disabled = false;
+      var out = el("doors-ticket-output");
+      if (!out) return;
+      out.textContent = data && data.ticket ? String(data.ticket) : "";
+      out.hidden = !out.textContent;
+    }).catch(function (err) {
+      if (btn) btn.disabled = false;
+      setMsg("doors-error", msgFor(err && err.code), true);
+    });
+  }
+
+  function reserveDoorSpot() {
+    var btn = el("doors-presale-reserve");
+    if (btn) btn.disabled = true;
+    setMsg("doors-error", "");
+    api("/api/presale/reserve", {}).then(function (data) {
+      if (btn) btn.disabled = false;
+      if (me) me.presaleHeld = !!data.held;
+      setDoorPresaleState(!!data.held);
+    }).catch(function (err) {
+      if (btn) btn.disabled = false;
+      setMsg("doors-error", msgFor(err && err.code), true);
+    });
+  }
+
+  function cancelDoorSpot() {
+    var btn = el("doors-presale-cancel");
+    if (btn) btn.disabled = true;
+    setMsg("doors-error", "");
+    api("/api/presale/cancel", {}).then(function (data) {
+      if (btn) btn.disabled = false;
+      if (me) me.presaleHeld = !!data.held;
+      setDoorPresaleState(!!data.held);
+    }).catch(function (err) {
+      if (btn) btn.disabled = false;
+      setMsg("doors-error", msgFor(err && err.code), true);
+    });
+  }
+
+  function showDoors(human) {
+    var body = el("doors-body");
+    if (!body) return;
+    while (body.firstChild) body.removeChild(body.firstChild);
+    var frag = cloneTemplate("tpl-doors");
+    if (!frag) return;
+    body.appendChild(frag);
+    setDoorPresaleState(!!(human && human.presaleHeld));
+    var buttons = body.querySelectorAll("[data-audience]");
+    for (var i = 0; i < buttons.length; i++) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          requestTicket(btn.getAttribute("data-audience"), btn);
+        });
+      })(buttons[i]);
+    }
+    var reserve = el("doors-presale-reserve");
+    if (reserve) reserve.addEventListener("click", reserveDoorSpot);
+    var cancel = el("doors-presale-cancel");
+    if (cancel) cancel.addEventListener("click", cancelDoorSpot);
+    show("doors");
+  }
+
+  function showDoorsDenied() {
+    var body = el("doors-body");
+    if (!body) return;
+    while (body.firstChild) body.removeChild(body.firstChild);
+    var frag = cloneTemplate("tpl-doors-denied");
+    if (!frag) return;
+    body.appendChild(frag);
+    show("doors");
+  }
+
+  function startDoors() {
+    show("loading");
+    loadMe().then(function (human) {
+      if (!human) { location.href = "/login"; return; }
+      if (human.status === "removed") { show("gone"); return; }
+      if (human.status === "proven") { showDoors(human); return; }
+      showDoorsDenied();
+    });
   }
 
   function connectChat() {
@@ -628,13 +805,27 @@
           chatAwaiting = false;
           chatPrev = "";
           el("chat-input").value = "";
+          el("chat-input").style.height = "";
           el("chat-send").disabled = false;
         }
         refreshMe();
+      } else if (data.type === "slash") {
+        var slashYou = data.you || {};
+        if (me) {
+          if (typeof slashYou.standing === "number") me.standing = slashYou.standing;
+          if (typeof slashYou.frozen === "boolean") me.frozen = slashYou.frozen;
+          if (typeof slashYou.status === "string") me.status = slashYou.status;
+          applyProfile(me);
+        }
+        if (typeof slashYou.standing === "number") el("chat-standing").textContent = String(slashYou.standing);
+        if (slashYou.reprove || slashYou.status === "disputed") {
+          chatLeaving = true;
+          location.href = "/dispute";
+          return;
+        }
+        setMsg("chat-msg", slashYou.frozen ? "A connected person was removed. Invites are paused." : "A connected person was removed.", false);
       } else if (data.type === "error") {
         if (data.code === "fresh_required") {
-          chatAwaiting = false;
-          el("chat-send").disabled = false;
           el("chat-reauth").hidden = false;
           setMsg("chat-msg", msgFor("fresh_required"), true);
         } else if (data.code === "replaced") {
@@ -670,7 +861,6 @@
 
   function startChat() {
     show("chat");
-    setMoreOpen(false);
     el("chat-input").disabled = true;
     el("chat-send").disabled = true;
     setMsg("chat-msg", "");
@@ -691,11 +881,7 @@
       btn.disabled = false;
       btn.hidden = true;
       if (me) me.fresh = true;
-      chatAwaiting = false;
-      chatPrev = "";
-      el("chat-input").value = "";
-      el("chat-send").disabled = false;
-      setMsg("chat-msg", "Verified. Type your message again.");
+      setMsg("chat-msg", "Verified.");
       refreshMe();
     }).catch(function (err) {
       btn.disabled = false;
@@ -754,6 +940,538 @@
     chatWs.send(JSON.stringify({ type: "edit", at: at, del: del, ins: ins }));
   }
 
+  // ---- public feed ----
+  function normalizeFeedPreset(value) {
+    for (var i = 0; i < FEED_PRESETS.length; i++) {
+      if (FEED_PRESETS[i].value === value) return value;
+    }
+    return "default";
+  }
+
+  function readStoredFeedPreset() {
+    try {
+      var stored = window.localStorage.getItem(FEED_PRESET_KEY);
+      return stored ? normalizeFeedPreset(stored) : "default";
+    } catch (e) {
+      return "default";
+    }
+  }
+
+  function storeFeedPreset(value) {
+    try { window.localStorage.setItem(FEED_PRESET_KEY, value); } catch (e) {}
+  }
+
+  function syncFeedPresetControls() {
+    var ids = ["feed-preset", "chat-advanced-feed-preset"];
+    for (var i = 0; i < ids.length; i++) {
+      var node = el(ids[i]);
+      if (node) node.value = feedPreset;
+    }
+  }
+
+  function setFeedPreset(value, reloadFeed) {
+    feedPreset = normalizeFeedPreset(value);
+    storeFeedPreset(feedPreset);
+    syncFeedPresetControls();
+    if (reloadFeed && location.pathname === "/feed") loadFeed();
+  }
+
+  function buildPresetSelect(id, testid, labelText) {
+    var select = document.createElement("select");
+    select.id = id;
+    select.className = "preset-select";
+    select.setAttribute("data-testid", testid);
+    select.setAttribute("aria-label", labelText);
+    for (var i = 0; i < FEED_PRESETS.length; i++) {
+      var option = document.createElement("option");
+      option.value = FEED_PRESETS[i].value;
+      option.textContent = FEED_PRESETS[i].label;
+      select.appendChild(option);
+    }
+    select.value = feedPreset;
+    select.addEventListener("change", function () {
+      setFeedPreset(select.value, false);
+    });
+    return select;
+  }
+
+  function appendFeedPresetControl(panel) {
+    var row = document.createElement("div");
+    row.className = "advanced-row advanced-preset-row";
+    var label = document.createElement("label");
+    label.className = "advanced-label";
+    label.setAttribute("for", "chat-advanced-feed-preset");
+    label.textContent = "Feed order";
+    row.appendChild(label);
+    row.appendChild(buildPresetSelect("chat-advanced-feed-preset", "chat-advanced-feed-preset", "Feed order"));
+    panel.appendChild(row);
+  }
+
+  function postMsgFor(code) {
+    if (code === "length") return "Keep it under 280.";
+    if (code === "bad_parent") return "That post is gone.";
+    if (code === "bad_mime") return "That file type is not supported.";
+    if (code === "part_size") return "Each part must be under 64 KB.";
+    if (code === "post_size") return "Parts together must be under 128 KB.";
+    if (code === "parts") return "Too many parts.";
+    return msgFor(code);
+  }
+
+  function isAllowedFeedMime(mime) {
+    for (var i = 0; i < FEED_ALLOWED_MIMES.length; i++) {
+      if (FEED_ALLOWED_MIMES[i] === mime) return true;
+    }
+    return false;
+  }
+
+  function utf8Bytes(text) {
+    try { return new TextEncoder().encode(text).length; } catch (e) { return text.length; }
+  }
+
+  function bytesToBase64(bytes) {
+    var chunks = [];
+    var chunk = 0x8000;
+    for (var i = 0; i < bytes.length; i += chunk) {
+      chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk)));
+    }
+    return btoa(chunks.join(""));
+  }
+
+  function feedMimeForFile(file) {
+    var mime = String(file.type || "").toLowerCase();
+    if (mime) return mime;
+    var name = String(file.name || "").toLowerCase();
+    var dot = name.lastIndexOf(".");
+    var ext = dot >= 0 ? name.slice(dot + 1) : "";
+    if (ext === "txt") return "text/plain";
+    if (ext === "png") return "image/png";
+    if (ext === "jpg" || ext === "jpeg") return "image/jpeg";
+    if (ext === "webp") return "image/webp";
+    if (ext === "gif") return "image/gif";
+    if (ext === "mp3") return "audio/mpeg";
+    if (ext === "ogg") return "audio/ogg";
+    if (ext === "json") return "application/json";
+    return "";
+  }
+
+  function partDataUrl(mime, content) {
+    return "data:" + mime + ";base64," + content;
+  }
+
+  function readFeedFile(file) {
+    return new Promise(function (resolve, reject) {
+      var mime = feedMimeForFile(file);
+      if (!isAllowedFeedMime(mime)) { reject({ code: "bad_mime" }); return; }
+      if (file.size > FEED_MAX_PART_BYTES) { reject({ code: "part_size" }); return; }
+      var reader = new FileReader();
+      reader.onerror = function () { reject(new Error("read")); };
+      if (mime === "text/plain" || mime === "application/json") {
+        reader.onload = function () {
+          var content = String(reader.result || "");
+          if (!content) { reject({ code: "length" }); return; }
+          resolve({ mime: mime, content: content, name: String(file.name || mime) });
+        };
+        reader.readAsText(file);
+      } else {
+        reader.onload = function () {
+          var bytes = new Uint8Array(reader.result);
+          resolve({ mime: mime, content: bytesToBase64(bytes), name: String(file.name || mime) });
+        };
+        reader.readAsArrayBuffer(file);
+      }
+    });
+  }
+
+  function feedAttachmentBytes() {
+    var total = 0;
+    for (var i = 0; i < feedAttachments.length; i++) total += utf8Bytes(feedAttachments[i].content);
+    return total;
+  }
+
+  function renderFeedAttachments() {
+    var box = el("feed-attachments");
+    if (!box) return;
+    while (box.firstChild) box.removeChild(box.firstChild);
+    box.hidden = feedAttachments.length === 0;
+    for (var i = 0; i < feedAttachments.length; i++) {
+      (function (attachment, index) {
+        var row = document.createElement("div");
+        row.className = "feed-attachment";
+        row.setAttribute("data-testid", "feed-attachment");
+        if (attachment.mime.indexOf("image/") === 0) {
+          var img = document.createElement("img");
+          img.className = "feed-attachment-thumb";
+          img.alt = "";
+          img.src = partDataUrl(attachment.mime, attachment.content);
+          row.appendChild(img);
+        } else if (attachment.mime.indexOf("audio/") === 0) {
+          var audio = document.createElement("audio");
+          audio.className = "feed-attachment-audio";
+          audio.controls = true;
+          audio.preload = "metadata";
+          audio.src = partDataUrl(attachment.mime, attachment.content);
+          row.appendChild(audio);
+        }
+        var label = document.createElement("span");
+        label.className = "feed-attachment-name";
+        label.textContent = attachment.name;
+        row.appendChild(label);
+        var remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "secondary feed-attachment-remove";
+        remove.setAttribute("data-testid", "feed-attachment-remove");
+        remove.textContent = "Remove";
+        remove.addEventListener("click", function () {
+          feedAttachments.splice(index, 1);
+          renderFeedAttachments();
+        });
+        row.appendChild(remove);
+        box.appendChild(row);
+      })(feedAttachments[i], i);
+    }
+  }
+
+  function addFeedFiles(fileList) {
+    var files = [];
+    for (var i = 0; i < fileList.length; i++) files.push(fileList[i]);
+    if (!files.length) return;
+    Promise.all(files.map(readFeedFile)).then(function (items) {
+      for (var j = 0; j < items.length; j++) {
+        var content = items[j].content;
+        if (feedAttachmentBytes() + utf8Bytes(content) > FEED_MAX_POST_BYTES) {
+          setMsg("feed-msg", postMsgFor("post_size"), true);
+          renderFeedAttachments();
+          return;
+        }
+        feedAttachments.push(items[j]);
+      }
+      renderFeedAttachments();
+      setMsg("feed-msg", "");
+    }).catch(function (err) {
+      setMsg("feed-msg", postMsgFor(err && err.code ? err.code : "error"), true);
+    });
+  }
+
+  function appendFeedContent(parent, parts, fallbackText, isReply) {
+    var list = Array.isArray(parts) ? parts : [];
+    var textClass = isReply ? "feed-reply-text" : "feed-post-text";
+    var textTestId = isReply ? "feed-reply-text" : "feed-post-text";
+    if (!list.length) {
+      if (fallbackText) {
+        var plain = document.createElement("span");
+        plain.className = textClass;
+        plain.setAttribute("data-testid", textTestId);
+        plain.textContent = fallbackText;
+        parent.appendChild(plain);
+      }
+      return;
+    }
+    var wrap = document.createElement("div");
+    wrap.className = "feed-parts";
+    wrap.setAttribute("data-testid", isReply ? "feed-reply-parts" : "feed-post-parts");
+    for (var i = 0; i < list.length; i++) {
+      var part = list[i] || {};
+      var mime = String(part.mime || part.mimeType || "").toLowerCase();
+      var content = typeof part.content === "string" ? part.content : "";
+      if (mime === "text/plain") {
+        var text = document.createElement("span");
+        text.className = textClass;
+        text.setAttribute("data-testid", textTestId);
+        text.textContent = content;
+        wrap.appendChild(text);
+      } else if (mime === "application/json") {
+        var pre = document.createElement("pre");
+        pre.className = "feed-part-json";
+        pre.setAttribute("data-testid", "feed-part-json");
+        pre.textContent = content;
+        wrap.appendChild(pre);
+      } else if (mime.indexOf("image/") === 0) {
+        var img = document.createElement("img");
+        img.className = "feed-part-image";
+        img.setAttribute("data-testid", "feed-part-image");
+        img.alt = "Shared image";
+        img.loading = "lazy";
+        img.src = partDataUrl(mime, content);
+        wrap.appendChild(img);
+      } else if (mime.indexOf("audio/") === 0) {
+        var audio = document.createElement("audio");
+        audio.className = "feed-part-audio";
+        audio.setAttribute("data-testid", "feed-part-audio");
+        audio.controls = true;
+        audio.preload = "metadata";
+        audio.src = partDataUrl(mime, content);
+        wrap.appendChild(audio);
+      }
+    }
+    parent.appendChild(wrap);
+  }
+
+  function appendFeedReply(list, reply) {
+    var li = document.createElement("li");
+    li.className = "feed-reply";
+    li.setAttribute("data-testid", "feed-reply");
+    li.setAttribute("data-reply-id", String(reply.id));
+    var top = document.createElement("div");
+    top.className = "feed-reply-top";
+    var name = document.createElement("span");
+    name.className = "feed-reply-name";
+    name.setAttribute("data-testid", "feed-reply-name");
+    name.textContent = reply.name;
+    top.appendChild(name);
+    var timeText = shortTime(reply.at);
+    if (timeText) {
+      var time = document.createElement("span");
+      time.className = "feed-post-time";
+      time.textContent = timeText;
+      top.appendChild(time);
+    }
+    li.appendChild(top);
+    appendFeedContent(li, reply.parts, reply.text, true);
+    list.appendChild(li);
+  }
+
+  function appendFeedPost(post) {
+    var list = el("feed-list");
+    var li = document.createElement("li");
+    var own = !!(me && post.author === me.id);
+    li.className = own ? "feed-post own" : "feed-post";
+    li.setAttribute("data-testid", "feed-post");
+    li.setAttribute("data-post-id", String(post.id));
+
+    var top = document.createElement("div");
+    top.className = "feed-post-top";
+    var avatar = document.createElement("span");
+    avatar.className = "msg-avatar";
+    avatar.setAttribute("aria-hidden", "true");
+    avatar.textContent = String(post.name || "?").trim().charAt(0) || "?";
+    top.appendChild(avatar);
+    var name = document.createElement("span");
+    name.className = "feed-post-name";
+    name.setAttribute("data-testid", "feed-post-name");
+    name.textContent = post.name;
+    top.appendChild(name);
+    var timeText = shortTime(post.at);
+    if (timeText) {
+      var time = document.createElement("span");
+      time.className = "feed-post-time";
+      time.textContent = timeText;
+      top.appendChild(time);
+    }
+    li.appendChild(top);
+
+    appendFeedContent(li, post.parts, post.text, false);
+
+    var actions = document.createElement("div");
+    actions.className = "feed-post-actions";
+    var replyBtn = document.createElement("button");
+    replyBtn.type = "button";
+    replyBtn.className = "secondary";
+    replyBtn.setAttribute("data-testid", "feed-reply-btn");
+    replyBtn.setAttribute("aria-expanded", "false");
+    replyBtn.textContent = "Reply";
+    actions.appendChild(replyBtn);
+    li.appendChild(actions);
+
+    var replies = post.replies || [];
+    if (replies.length) {
+      var replyList = document.createElement("ul");
+      replyList.className = "feed-replies";
+      replyList.setAttribute("data-testid", "feed-replies");
+      for (var i = 0; i < replies.length; i++) appendFeedReply(replyList, replies[i]);
+      li.appendChild(replyList);
+    }
+
+    var form = document.createElement("form");
+    form.className = "composer feed-reply-form";
+    form.hidden = true;
+    form.setAttribute("autocomplete", "off");
+    var inputId = "feed-reply-input-" + String(post.id);
+    var label = document.createElement("label");
+    label.className = "sr-only";
+    label.setAttribute("for", inputId);
+    label.textContent = "Reply to " + String(post.name || "post");
+    var replyInput = document.createElement("textarea");
+    replyInput.id = inputId;
+    replyInput.setAttribute("data-testid", "feed-reply-input");
+    replyInput.rows = 1;
+    replyInput.maxLength = 280;
+    replyInput.placeholder = "Write a reply";
+    replyInput.spellcheck = false;
+    replyInput.setAttribute("aria-label", "Reply to " + String(post.name || "post"));
+    var replySend = document.createElement("button");
+    replySend.type = "submit";
+    replySend.className = "secondary";
+    replySend.setAttribute("data-testid", "feed-reply-send-btn");
+    replySend.textContent = "Send reply";
+    form.appendChild(label);
+    form.appendChild(replyInput);
+    form.appendChild(replySend);
+    li.appendChild(form);
+
+    replyBtn.addEventListener("click", function () {
+      form.hidden = !form.hidden;
+      replyBtn.setAttribute("aria-expanded", form.hidden ? "false" : "true");
+      if (!form.hidden) {
+        try { replyInput.focus(); } catch (e) {}
+      }
+    });
+    replyInput.addEventListener("input", function () {
+      autoGrow(replyInput, 96);
+    });
+    form.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var replyText = replyInput.value;
+      if (!replyText.trim()) {
+        setMsg("feed-msg", "Write a reply first.", true);
+        return;
+      }
+      replySend.disabled = true;
+      setMsg("feed-msg", "");
+      api("/api/posts", { text: replyText, parentId: post.id }).then(function () {
+        return loadFeed();
+      }).then(function () {
+        setMsg("feed-msg", "Reply sent.");
+      }).catch(function (err) {
+        replySend.disabled = false;
+        setMsg("feed-msg", postMsgFor(err && err.code), true);
+      });
+    });
+
+    list.appendChild(li);
+  }
+
+  function renderFeed(posts) {
+    var list = el("feed-list");
+    while (list.firstChild) list.removeChild(list.firstChild);
+    var empty = el("feed-empty");
+    if (empty) empty.hidden = !!(posts && posts.length);
+    if (!posts) return;
+    for (var i = 0; i < posts.length; i++) appendFeedPost(posts[i]);
+    list.scrollTop = 0;
+  }
+
+  function loadFeed() {
+    var feedUrl = "/api/feed";
+    return api(feedUrl + "?preset=" + encodeURIComponent(feedPreset)).then(function (data) {
+      renderFeed(data.posts || []);
+      el("feed-input").disabled = false;
+      el("feed-post-btn").disabled = false;
+      return data;
+    }).catch(function (err) {
+      el("feed-input").disabled = true;
+      el("feed-post-btn").disabled = true;
+      if (err && err.status === 401) { location.href = "/login"; return; }
+      if (err && err.code === "not_allowed") {
+        loadMe().then(function (human) { if (human) routeByStatus(human.status); });
+        return;
+      }
+      setMsg("feed-msg", postMsgFor(err && err.code), true);
+    });
+  }
+
+  function startFeed() {
+    show("feed");
+    syncFeedPresetControls();
+    el("feed-input").disabled = true;
+    el("feed-post-btn").disabled = true;
+    setMsg("feed-msg", "");
+    loadMe().then(function (human) {
+      if (!human) { location.href = "/login"; return; }
+      if (human.status === "removed") { show("gone"); return; }
+      if (human.status !== "probation" && human.status !== "proven") { routeByStatus(human.status); return; }
+      el("feed-name").textContent = human.name;
+      el("feed-standing").textContent = String(human.standing);
+      renderFeed([]);
+      loadFeed();
+    });
+  }
+
+  // ---- advanced panel (chat screen only) ----
+  function advRow(panel, label, value, mono) {
+    var row = document.createElement("div");
+    row.className = "advanced-row";
+    var l = document.createElement("span");
+    l.className = "advanced-label";
+    l.textContent = label;
+    var v = document.createElement("span");
+    v.className = mono ? "advanced-value mono" : "advanced-value";
+    if (typeof value === "string") v.textContent = value;
+    else v.appendChild(value);
+    row.appendChild(l);
+    row.appendChild(v);
+    panel.appendChild(row);
+  }
+
+  function advDate(ms) {
+    if (!ms) return "";
+    try { return new Date(ms).toLocaleDateString(); } catch (e) { return ""; }
+  }
+
+  function renderAdvanced(data) {
+    var panel = el("chat-advanced-panel");
+    while (panel.firstChild) panel.removeChild(panel.firstChild);
+
+    var fork = data.fork;
+    if (fork) advRow(panel, "Fork", String(fork.status || "") + " " + String(fork.commitment || ""), true);
+    else advRow(panel, "Fork", "None yet");
+
+    advRow(panel, "Balance", String(data.balance));
+
+    var v = data.vouches || {};
+    advRow(panel, "Vouches",
+      String(v.created || 0) + " created · " + String(v.used || 0) + " used · " +
+      String(v.unused || 0) + " unused · " + String(v.expired || 0) + " expired");
+
+    var s = data.slashes || { count: 0, rows: [] };
+    var slashBox = document.createElement("span");
+    slashBox.className = "advanced-slashes";
+    var countLine = document.createElement("span");
+    countLine.textContent = String(s.count || 0) + (s.count === 1 ? " slash" : " slashes");
+    slashBox.appendChild(countLine);
+    var rows = s.rows || [];
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      var delta = Number(r.delta);
+      var line = document.createElement("span");
+      line.textContent = String(r.kind) + " " + (delta > 0 ? "+" : "") + String(delta) + " · " + advDate(r.created_at);
+      slashBox.appendChild(line);
+    }
+    advRow(panel, "Slashes", slashBox);
+
+    advRow(panel, "Swaps", data.swaps && data.swaps.available ? "Available" : "Not available");
+
+    var mining = data.mining;
+    if (mining && mining.available) {
+      var days = Number(mining.meatShareDays) || 0;
+      advRow(panel, "Mining (meat share days)", String(days));
+    } else {
+      advRow(panel, "Mining", "Not available");
+    }
+
+    advRow(panel, "Shared balance", data.sharedBalance && data.sharedBalance.available ? "Available" : "Not available");
+
+    appendFeedPresetControl(panel);
+  }
+
+  function loadAdvanced() {
+    var panel = el("chat-advanced-panel");
+    while (panel.firstChild) panel.removeChild(panel.firstChild);
+    var note = document.createElement("p");
+    note.className = "advanced-note";
+    note.textContent = "Loading...";
+    panel.appendChild(note);
+    api("/api/advanced").then(function (data) {
+      renderAdvanced(data);
+    }).catch(function () {
+      while (panel.firstChild) panel.removeChild(panel.firstChild);
+      var err = document.createElement("p");
+      err.className = "advanced-note";
+      err.textContent = "Not available right now.";
+      panel.appendChild(err);
+      appendFeedPresetControl(panel);
+    });
+  }
+
   function wireEvents() {
     el("landing-login").addEventListener("click", function () { location.href = "/login"; });
     el("join-btn").addEventListener("click", function () { if (joinCode) doRegister(joinCode); });
@@ -769,6 +1487,10 @@
         if (code === "paste") setMsg("interview-status", "Paste is off. Type it.", true);
       }
     );
+    el("interview-answer").addEventListener("input", function () {
+      updateInterviewCount();
+      autoGrow(el("interview-answer"), 190);
+    });
     el("interview-answer").addEventListener("keydown", function (ev) {
       if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) {
         ev.preventDefault();
@@ -776,7 +1498,11 @@
       }
     });
     el("interview-send").addEventListener("click", function () {
-      if (!interviewWs || interviewWs.readyState !== 1) return;
+      if (!interviewWs || interviewWs.readyState !== 1) {
+        setMsg("interview-status", "Connection lost. Reconnecting...", true);
+        connectInterview();
+        return;
+      }
       var text = el("interview-answer").value;
       if (!text.trim()) {
         setMsg("interview-status", "Type an answer first.", true);
@@ -813,10 +1539,66 @@
       });
     });
 
-    el("chat-more").addEventListener("click", function () {
-      var btn = el("chat-more");
-      var open = btn.getAttribute("aria-expanded") === "true";
-      setMoreOpen(!open);
+    el("chat-feed-btn").addEventListener("click", function () { location.href = "/feed"; });
+    el("feed-back").addEventListener("click", function () { location.href = "/chat"; });
+    el("feed-preset").value = feedPreset;
+    el("feed-preset").addEventListener("change", function () {
+      setFeedPreset(el("feed-preset").value, true);
+    });
+    el("feed-input").addEventListener("input", function () {
+      autoGrow(el("feed-input"), 112);
+    });
+    el("feed-attach-btn").addEventListener("click", function () {
+      el("feed-files").click();
+    });
+    el("feed-files").addEventListener("change", function () {
+      addFeedFiles(el("feed-files").files || []);
+      el("feed-files").value = "";
+    });
+    el("feed-form").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var input = el("feed-input");
+      var btn = el("feed-post-btn");
+      if (btn.disabled) return;
+      var text = input.value;
+      if (!text.trim() && feedAttachments.length === 0) {
+        setMsg("feed-msg", "Write something first.", true);
+        return;
+      }
+      btn.disabled = true;
+      setMsg("feed-msg", "");
+      var payload;
+      if (feedAttachments.length === 0) {
+        payload = { text: text };
+      } else {
+        var parts = [];
+        if (text.trim()) parts.push({ mime: "text/plain", content: text.trim() });
+        for (var i = 0; i < feedAttachments.length; i++) {
+          parts.push({ mime: feedAttachments[i].mime, content: feedAttachments[i].content });
+        }
+        payload = { parts: parts };
+      }
+      api("/api/posts", payload).then(function () {
+        input.value = "";
+        input.style.height = "";
+        feedAttachments = [];
+        var filesInput = el("feed-files");
+        if (filesInput) filesInput.value = "";
+        renderFeedAttachments();
+        return loadFeed();
+      }).then(function () {
+        if (!el("feed-input").disabled) setMsg("feed-msg", "Posted.");
+      }).catch(function (err) {
+        btn.disabled = false;
+        setMsg("feed-msg", postMsgFor(err && err.code), true);
+      });
+    });
+    el("chat-advanced-btn").addEventListener("click", function () {
+      var panel = el("chat-advanced-panel");
+      var open = panel.hidden;
+      panel.hidden = !open;
+      el("chat-advanced-btn").setAttribute("aria-expanded", open ? "true" : "false");
+      if (open) loadAdvanced();
     });
     el("chat-reauth").addEventListener("click", doReauthInChat);
     el("chat-presale").addEventListener("click", reserveOrCancelSpot);
@@ -846,6 +1628,9 @@
       setMsg("chat-msg", "");
       chatWs.send(JSON.stringify({ type: "send", text: text }));
     });
+    el("chat-input").addEventListener("input", function () {
+      autoGrow(el("chat-input"), 128);
+    });
     wireEditor(
       el("chat-input"),
       function () { return chatPrev; },
@@ -860,6 +1645,10 @@
   function boot() {
     wireEvents();
     var path = location.pathname;
+    if (path === "/v/interview" || path === "/v/interview/") {
+      location.replace("/interview");
+      return;
+    }
     if (path.indexOf("/v/") === 0) {
       joinCode = decodeURIComponent(path.slice(3)).trim();
       show("join");
@@ -876,6 +1665,8 @@
     if (path === "/interview") { startInterview(); return; }
     if (path === "/dispute") { showDispute(); return; }
     if (path === "/chat") { startChat(); return; }
+    if (path === "/feed") { startFeed(); return; }
+    if (path === "/doors") { startDoors(); return; }
     loadMe().then(function (human) {
       if (human && human.status !== "removed") { routeByStatus(human.status); return; }
       show("landing");

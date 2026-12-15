@@ -10,7 +10,7 @@ if [ ! -f "$SRC/index.html" ] || [ ! -f "$SRC/app.js" ] || [ ! -f "$SRC/style.cs
   exit 1
 fi
 mkdir -p "$DEST"
-for f in index.html app.js style.css favicon.svg; do
+for f in index.html app.js style.css favicon.svg downloads.html downloads.js; do
   if [ -f "$SRC/$f" ]; then cp "$SRC/$f" "$DEST/$f"; fi
 done
 echo "Synced web UI assets from $SRC"

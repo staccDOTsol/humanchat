@@ -87,6 +87,23 @@ while IFS= read -r -d '' f; do class_files+=("$f"); done < <(find "$CLASSES" -na
 
 echo "Packaging..."
 (cd "$DEX" && zip -q -X "$UNSIGNED" classes.dex)
+JNI_LIBS="$ROOT/app/src/main/jniLibs"
+for abi in arm64-v8a x86_64; do
+  if [ ! -f "$JNI_LIBS/$abi/libtor.so" ]; then
+    echo "Missing bundled Tor binary for $abi: $JNI_LIBS/$abi/libtor.so" >&2
+    exit 1
+  fi
+done
+# Android expects native libraries under lib/<abi>/ in the APK.
+python3 - "$UNSIGNED" "$JNI_LIBS" <<'PY'
+import sys, zipfile
+apk, jni = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(apk, "a", compression=zipfile.ZIP_DEFLATED) as z:
+    for abi in ("arm64-v8a", "x86_64"):
+        arc = "lib/" + abi + "/libtor.so"
+        if arc not in z.namelist():
+            z.write(jni + "/" + abi + "/libtor.so", arc)
+PY
 "$ZIPALIGN" -f -p 4 "$UNSIGNED" "$ALIGNED"
 
 SIGNING_DIR="$ROOT/.signing"
