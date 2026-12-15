@@ -175,8 +175,8 @@ export async function callProver(
       const fallback = await pickProverModel(doFetch, base, remaining, model);
       if (fallback && fallback !== model) res = await post(fallback);
     }
-    for (let attempt = 0; res.status === 429 && attempt < 6 && remaining() > 1500; attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, 800));
+    for (let attempt = 0; (res.status === 429 || res.status === 503) && attempt < 4 && remaining() > 2000; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
       res = await post(model);
     }
     if (!res.ok) return fail("prover_http");
