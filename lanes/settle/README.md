@@ -215,8 +215,19 @@ python3 -m settle --live     # exits 3 with the "a person has to enable it" erro
 
 `python3 -m settle --source rows.jsonl --behind` plans every pending
 `fork_settlement` outbox row as two-party SHA-256 HTLC swaps into BTC,
-qwencoin and other SHA-256 chains (BCH, BSV, NMC, PPC, XEC), and runs each
-plan only on the in-memory `SimulatedExecutor`. Nothing is signed, broadcast
-or moved; `--live` still exits 3. Rows carry no amount, so legs use a nominal
-simulated notional. The only human-facing output is
+qwencoin (QWEN) and the other SHA-256 hashlock chains: BCH, BSV, NMC, PPC,
+XEC, LTC, DOGE, DASH, QTUM, DGB, SYS, FTC, VIA. Escrow gives QWEN; for the
+QWEN target it gives BTC. A requested target (or numeraire) that is delisted
+is skipped and never appears in a plan, and delisted fork tickers never appear
+in any plan.
+
+Every plan runs only on the in-memory `SimulatedExecutor`: the honest path,
+the timeout path (no secret revealed; both legs refund after their locktimes),
+and disappearing-counterparty paths (`never_funds`, `funds_then_silent`), all
+conserving supply and with no honest party losing both legs. Re-running
+`plan_behind_the_scenes` on the same engine is idempotent: it reuses stored
+plans with the same plan ids and stores no duplicates (even with default
+random secrets). Nothing is signed, broadcast, socketed or moved; `--live`
+still exits 3. Rows carry no amount, so legs use a nominal simulated notional.
+The only human-facing output is
 `{"message": "Settlement is handled out of sight."}`.

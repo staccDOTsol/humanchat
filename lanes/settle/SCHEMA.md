@@ -310,6 +310,16 @@ A quote touching a delisted ticker is rejected.
   adjacent difference at least `timelock_margin_seconds`.
 * `kind = "prover_pay"`: one leg from `payer` to `prover`; the prover is the
   secret holder and recipient; the payer refunds after `locktime`.
+* `kind = "settlement_swap"` (behind the scenes, `source =
+  "behind_the_scenes"`): two legs between `escrow:<intent id>` and
+  `maker:<give>-><get>`. Escrow gives `QWEN`; for the `QWEN` target escrow
+  gives `BTC`. Leg 0 (escrow's outgoing) has the later locktime, leg 1 the
+  earlier one; the escrow holds the secret and claims leg 1 first. Default
+  targets (`SHA256_TARGETS`) are BTC, QWEN, BCH, BSV, NMC, PPC, XEC, LTC,
+  DOGE, DASH, QTUM, DGB, SYS, FTC, VIA. A delisted requested target or asset
+  is skipped and never planned; delisted fork tickers never appear in a plan.
+  Re-running planning on the same engine reuses stored plans (same `plan_id`,
+  no duplicates).
 * Every leg is a native SHA-256 HTLC on the asset's chain: no bridge, no
   wrapped coin. All legs of a plan share one `secret_hash`.
 
@@ -335,9 +345,16 @@ A quote touching a delisted ticker is rejected.
 }
 ```
 
-`policy` is `"honest"` or the name of an explicit absence scenario.
-`absent` in `SimulatedExecutor.execute(plan, absent=...)` maps a party to
-`never_funds`, `funds_then_silent` or `claims_then_silent`.
+`policy` is `"honest"`, `"timeout"`, or the name of an explicit absence
+scenario. `absent` in `SimulatedExecutor.execute(plan, absent=...)` maps a
+party to `never_funds`, `funds_then_silent` or `claims_then_silent`.
+`timeout=True` attempts no claims (the secret is never revealed) so every
+funded leg is refunded by its funder only after its locktime; conservation
+holds and no honest party loses both legs. Behind-the-scenes runs
+(`settle/background.py`) simulate the honest, timeout and disappearing-
+counterparty paths for every plan; `operator_view()` includes
+`simulations`, `timeout_simulations`, `disappearing_simulations` and
+`skipped` (all internal, never human-facing).
 
 ## 5. Human-facing projection (`settle/behind.py`)
 

@@ -25,10 +25,14 @@ from .planner import Plan, check_plan_integrity, check_timelock_safety
 from .schema import TICKER_RE
 
 DEFAULT_NUMERAIRE = "QWEN"
-SHA256_TARGETS: Tuple[str, ...] = ("BTC", "QWEN", "BCH", "BSV", "NMC", "PPC", "XEC")
+SHA256_TARGETS: Tuple[str, ...] = (
+    "BTC", "QWEN", "BCH", "BSV", "NMC", "PPC", "XEC",
+    "LTC", "DOGE", "DASH", "QTUM", "DGB", "SYS", "FTC", "VIA",
+)
 DEFAULT_NOTIONAL = 100_000  # nominal simulated units per leg; not a real amount
 SETTLEMENT_SWAP_KIND = "settlement_swap"
 SWAPPABLE_INTENT_KINDS = frozenset({"fork_delisted"})
+DISAPPEARING_MODES: Tuple[str, ...] = ("never_funds", "funds_then_silent")
 
 
 @dataclass
@@ -36,6 +40,8 @@ class BehindRun:
     plans: List[Plan] = field(default_factory=list)
     simulations: List[Dict[str, Any]] = field(default_factory=list)
     skipped: List[Dict[str, Any]] = field(default_factory=list)
+    timeout_simulations: List[Dict[str, Any]] = field(default_factory=list)
+    disappearing_simulations: List[Dict[str, Any]] = field(default_factory=list)
 
     def operator_view(self) -> Dict[str, Any]:
         """Internal/operator detail. Never send this to a human screen."""
@@ -46,6 +52,8 @@ class BehindRun:
             "broadcast": False,
             "plans": [p.to_dict() for p in self.plans],
             "simulations": self.simulations,
+            "timeout_simulations": self.timeout_simulations,
+            "disappearing_simulations": self.disappearing_simulations,
             "skipped": self.skipped,
         }
 
@@ -97,23 +105,97 @@ def build_settlement_swap_plan(engine: Any, intent_id: str, give: str, get: str,
     )
 
 
-def _simulate(plan: Plan, now: int) -> Dict[str, Any]:
+def _initial_balances(plan: Plan) -> Dict[str, Dict[str, int]]:
     initial: Dict[str, Dict[str, int]] = {}
     for leg in plan.legs:
         bals = initial.setdefault(leg.asset, {})
         bals[leg.from_party] = bals.get(leg.from_party, 0) + leg.amount
-    executor = SimulatedExecutor(start_time=now, initial_balances=initial)
+    return initial
+
+
+def _simulate(plan: Plan, now: int, *, absent: Dict[str, str] | None = None,
+              timeout: bool = False) -> Dict[str, Any]:
+    executor = SimulatedExecutor(start_time=now, initial_balances=_initial_balances(plan))
     if getattr(executor, "is_real_network", False):  # defensive; never true
         require_human_enable("execute")
-    return executor.execute(plan).to_dict()
+    return executor.execute(plan, absent=absent, timeout=timeout).to_dict()
+
+
+def _honest_parties_safe(plan: Plan, report: Dict[str, Any],
+                         absent_parties: Sequence[str]) -> bool:
+    """True when no non-absent party gave an outgoing leg and missed incoming."""
+    claimed = {a["leg_id"] for a in report.get("actions", [])
+               if a.get("ok") and a.get("action") == "claim"}
+    absent = set(absent_parties)
+    for party in plan.parties():
+        if party in absent:
+            continue
+        outgoing = [leg for leg in plan.legs if leg.from_party == party]
+        incoming = [leg for leg in plan.legs if leg.to_party == party]
+        if any(leg.leg_id in claimed for leg in outgoing):
+            if not all(leg.leg_id in claimed for leg in incoming):
+                return False
+    return True
+
+
+def simulate_timeout(plan: Plan, now: int) -> Dict[str, Any]:
+    """Simulate an all-honest timeout: no secret revealed, every leg refunds."""
+    result = _simulate(plan, now, timeout=True)
+    result["scenario"] = "timeout"
+    result["honest_parties_safe"] = _honest_parties_safe(plan, result, ())
+    return result
+
+
+def simulate_disappearing(plan: Plan, now: int, party: str,
+                          mode: str = "never_funds") -> Dict[str, Any]:
+    """Simulate ``party`` disappearing in ``mode`` on a behind-the-scenes plan."""
+    result = _simulate(plan, now, absent={party: mode})
+    result["scenario"] = "disappearing"
+    result["absent_party"] = party
+    result["absent_mode"] = mode
+    result["honest_parties_safe"] = _honest_parties_safe(plan, result, (party,))
+    return result
+
+
+def _delisted_tickers(engine: Any) -> set[str]:
+    delisted: set[str] = set()
+    ledger = getattr(engine, "ledger", None)
+    if ledger is not None:
+        delisted.update(getattr(ledger, "delisted_tickers", ()))
+    book = getattr(engine, "book", None)
+    if book is not None:
+        delisted.update(getattr(book, "delisted", ()))
+    return delisted
+
+
+def _find_existing_plan(engine: Any, intent_id: str, give: str, get: str,
+                        amount: int) -> Plan | None:
+    """Find an already-stored behind-the-scenes plan for this intent/pair."""
+    for plan in engine.plans.values():
+        if (plan.kind == SETTLEMENT_SWAP_KIND and plan.source == "behind_the_scenes"
+                and plan.row_id == intent_id and plan.input_amount == amount
+                and len(plan.legs) == 2
+                and plan.legs[0].asset == give and plan.legs[1].asset == get
+                and plan.legs[0].amount == amount and plan.legs[1].amount == amount):
+            return plan
+    return None
 
 
 def plan_behind_the_scenes(engine: Any, *, targets: Sequence[str] = SHA256_TARGETS,
                            numeraire: str = DEFAULT_NUMERAIRE,
                            amount: int = DEFAULT_NOTIONAL,
                            simulate: bool = True) -> BehindRun:
-    """Plan (and simulate) swaps for every pending fork settlement intent."""
+    """Plan (and simulate) swaps for every pending fork settlement intent.
+
+    Re-running on the same engine reuses the already-planned swap for each
+    (intent, target) pair, so plan ids are stable and no duplicate plans are
+    stored even when the planner's secret factory is non-deterministic.
+    Delisted assets (including a delisted requested target) are skipped and
+    never appear in a plan.  Honest, timeout-refund and disappearing-
+    counterparty simulations all run only on the in-memory SimulatedExecutor.
+    """
     run = BehindRun()
+    delisted = _delisted_tickers(engine)
     for intent in engine.intents():
         iid, kind = intent.get("id"), intent.get("kind")
         if intent.get("status") != "pending" or kind not in SWAPPABLE_INTENT_KINDS:
@@ -121,15 +203,40 @@ def plan_behind_the_scenes(engine: Any, *, targets: Sequence[str] = SHA256_TARGE
             continue
         for target in targets:
             give, get = _pair_for(target, numeraire)
-            plan = build_settlement_swap_plan(engine, iid, give, get, amount)
+            if target in delisted or give in delisted or get in delisted:
+                run.skipped.append({
+                    "id": iid, "target": target, "reason": "delisted target or asset",
+                    "delisted": sorted({a for a in (target, give, get) if a in delisted}),
+                })
+                continue
+            existing = _find_existing_plan(engine, iid, give, get, amount)
+            if existing is not None:
+                plan = existing
+            else:
+                plan = build_settlement_swap_plan(engine, iid, give, get, amount)
+                # Never store or emit a plan touching a delisted ticker.
+                if any(asset in delisted for asset in plan.assets()):
+                    run.skipped.append({
+                        "id": iid, "target": target, "reason": "delisted target or asset",
+                        "delisted": sorted(a for a in plan.assets() if a in delisted),
+                    })
+                    continue
             integrity = check_plan_integrity(plan)
             timing = check_timelock_safety(plan, now=engine.config.now)
             if not (integrity.ok and timing.ok):
                 run.skipped.append({"id": iid, "target": target, "reason": "unsafe plan",
                                     "problems": list(integrity.problems) + list(timing.problems)})
                 continue
-            engine.plans[plan.plan_id] = plan
+            if plan.plan_id not in engine.plans:
+                engine.plans[plan.plan_id] = plan
             run.plans.append(plan)
             if simulate:
-                run.simulations.append(_simulate(plan, engine.config.now))
+                now = engine.config.now
+                run.simulations.append(_simulate(plan, now))
+                run.timeout_simulations.append(simulate_timeout(plan, now))
+                for party in (plan.legs[0].from_party, plan.legs[1].from_party):
+                    for mode in DISAPPEARING_MODES:
+                        run.disappearing_simulations.append(
+                            simulate_disappearing(plan, now, party, mode)
+                        )
     return run

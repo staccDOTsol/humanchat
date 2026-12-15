@@ -321,6 +321,25 @@ class SimulatedExecutorTests(unittest.TestCase):
         self.assertTrue(rep3.conserved())
         self.assertEqual(rep3.actions, [])
 
+    def test_timeout_refunds_every_leg_after_locktime(self):
+        ex = SimulatedExecutor(start_time=1000, initial_balances=self.initial)
+        rep = ex.execute(self.plan, timeout=True)
+        self.assertEqual(rep.policy, "timeout")
+        self.assertTrue(rep.ok, rep.notes)
+        self.assertEqual(rep.claims, 0)
+        self.assertEqual(rep.refunds, len(self.plan.legs))
+        self.assertTrue(rep.conserved())
+        for leg in self.plan.legs:
+            chain = ex.chains[leg.chain]
+            self.assertEqual(chain.htlcs[leg.leg_id].status, "refunded")
+            self.assertEqual(chain.balance(leg.from_party), self.initial[leg.asset][leg.from_party])
+        by_id = {leg.leg_id: leg for leg in self.plan.legs}
+        refunds = [a for a in rep.actions if a.action == "refund"]
+        self.assertEqual(len(refunds), len(self.plan.legs))
+        for action in refunds:
+            self.assertGreaterEqual(action.time, by_id[action.leg_id].locktime)
+        self.assertIn("timeout", " ".join(rep.notes))
+
     def test_executor_reorg_claim_replay(self):
         # Manual reorg with the executor wrapper.
         leg0 = self.plan.legs[0]

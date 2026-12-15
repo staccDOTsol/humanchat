@@ -450,7 +450,7 @@ class SimulatedExecutor(Executor):
         return out
 
     def execute(self, plan: Plan, absent: Optional[Mapping[str, str]] = None,
-                policy: str = "honest") -> ExecutionReport:
+                policy: str = "honest", timeout: bool = False) -> ExecutionReport:
         """Run ``plan`` on the simulated chains.
 
         ``absent`` maps party -> one of:
@@ -462,9 +462,13 @@ class SimulatedExecutor(Executor):
           (no refund).
 
         Honest parties fund, claim when the secret is public, and after their
-        locktime refund any outgoing leg still unclaimed.
+        locktime refund any outgoing leg still unclaimed.  With
+        ``timeout=True`` no party claims (the secret is never revealed); every
+        funded leg is refunded by its funder once its locktime is reached.
         """
-        policy_name = policy if absent else "honest"
+        if not isinstance(timeout, bool):
+            raise ValueError("timeout must be a boolean")
+        policy_name = "timeout" if timeout else (policy if absent else "honest")
         absent_map = dict(absent or {})
         parties = set(plan.parties())
         for p, mode in absent_map.items():
@@ -507,7 +511,11 @@ class SimulatedExecutor(Executor):
         all_funded = len(funded_legs) == len(plan.legs)
 
         # ---------------------------------------------------------- claims
-        if all_funded:
+        if timeout:
+            report.notes.append(
+                "timeout scenario: no claim was attempted; funded legs refund after locktime"
+            )
+        elif all_funded:
             known: Set[str] = {plan.secret_holder}
             pending: List[Leg] = list(plan.legs)
             progress = True
