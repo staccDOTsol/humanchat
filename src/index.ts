@@ -82,6 +82,14 @@ function originOk(request: Request, env: Env): boolean {
     request.headers.get("sec-fetch-site") === "same-origin";
 }
 
+// Browsers send Origin on a WebSocket handshake, but Chrome does not send Sec-Fetch-Site.
+// Origin is set by the browser and is the cross-site check. If Sec-Fetch-Site is present, it must be same-origin.
+function wsOriginOk(request: Request, env: Env): boolean {
+  if (request.headers.get("origin") !== env.ORIGIN) return false;
+  const site = request.headers.get("sec-fetch-site");
+  return site === null || site === "same-origin";
+}
+
 interface WsAttachment {
   wsId: string;
   humanId: string;
@@ -624,7 +632,7 @@ export class Ledger implements DurableObject {
   // ---- WebSocket upgrade and events ----
   private async handleUpgrade(request: Request, store: Store, url: URL): Promise<Response> {
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return fail("upgrade", 426);
-    if (!originOk(request, this.env)) return fail("origin", 403);
+    if (!wsOriginOk(request, this.env)) return fail("origin", 403);
     const now = Date.now();
     const sess = await this.sessionFrom(request, store, now);
     if (!sess) return fail("auth", 401);
@@ -1117,6 +1125,15 @@ export default {
         headers: request.headers,
       })));
     }
-    return harden(await env.ASSETS.fetch(request));
+    const asset = await env.ASSETS.fetch(request);
+    if (asset.status !== 404) return harden(asset);
+    if (request.method !== "GET" && request.method !== "HEAD") return harden(asset);
+    const last = path.split("/").pop() || "";
+    if (last.includes(".")) return harden(asset);
+    const indexUrl = new URL("/index.html", url);
+    return harden(await env.ASSETS.fetch(new Request(indexUrl.toString(), {
+      method: request.method,
+      headers: request.headers,
+    })));
   },
 };

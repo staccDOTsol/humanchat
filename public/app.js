@@ -389,6 +389,12 @@
     ws.onclose = function () {
       if (interviewWs !== ws) return;
       interviewWs = null;
+      var q = el("interview-question");
+      if (q && q.textContent === "Get ready.") {
+        setMsg("interview-status", "Could not start. Try again.", true);
+        var retry = el("interview-retry");
+        if (retry) retry.hidden = false;
+      }
     };
     ws.onerror = function () {};
   }
