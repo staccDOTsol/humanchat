@@ -386,7 +386,17 @@ p { margin: 0; }
 }
 
 /* Controls */
-button, input, textarea { font: inherit; color: inherit; }
+button, input, textarea, select { font: inherit; color: inherit; }
+select {
+  min-height: 44px;
+  padding: 6px 30px 6px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--panel-soft);
+  color: var(--text);
+  cursor: pointer;
+}
+select:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 button {
   min-height: 44px;
   border-radius: var(--radius);
@@ -807,4 +817,154 @@ label { font-size: 0.82rem; color: var(--muted); font-weight: 600; }
     align-items: flex-start;
     width: 100%;
   }
+}
+
+/* Public feed */
+.feed-screen {
+  width: 100%;
+  max-width: 860px;
+  margin: 0 auto;
+  justify-content: flex-start;
+  height: calc(100dvh - 40px);
+  min-height: 0;
+  padding: 0;
+  gap: 11px;
+  animation: none;
+}
+.feed-controls {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 0 2px;
+  min-width: 0;
+}
+.feed-preset-label {
+  font-size: 0.72rem; font-weight: 700; letter-spacing: 0.12em;
+  text-transform: uppercase; color: var(--faint);
+}
+.preset-select { min-height: 44px; font-size: 0.82rem; font-weight: 600; min-width: 0; max-width: 100%; }
+.advanced-preset-row { align-items: center; }
+.advanced-preset-row .preset-select { min-height: 44px; font-size: 0.78rem; }
+.feed-composer textarea { max-height: 112px; min-width: 0; }
+.feed-composer .attach-btn {
+  flex: 0 0 auto; min-width: 44px; min-height: 44px; height: 44px;
+  padding: 0 12px; border-radius: 999px; font-size: 0.78rem;
+}
+.feed-attachments {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 2px 0;
+}
+.feed-attachment {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 8px; min-width: 0;
+  border: 1px solid var(--line); border-radius: 14px;
+  background: var(--panel);
+}
+.feed-attachment-thumb {
+  width: 48px; height: 48px; flex: 0 0 48px; object-fit: cover;
+  border-radius: 10px; border: 1px solid var(--line); background: rgba(6, 14, 11, 0.55);
+}
+.feed-attachment-audio {
+  width: 120px; max-width: 42vw; flex: 0 1 auto; height: 44px;
+}
+.feed-attachment-name {
+  flex: 1 1 auto; min-width: 0;
+  font-size: 0.78rem; color: var(--muted);
+  overflow-wrap: anywhere; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.feed-attachment-remove {
+  flex: 0 0 auto; min-width: 44px; min-height: 44px; height: 44px;
+  padding: 0 12px; font-size: 0.74rem;
+}
+.feed-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 150px;
+  display: flex;
+}
+.feed-list {
+  list-style: none;
+  margin: 0;
+  padding: 16px;
+  flex: 1 1 auto;
+  min-height: 150px;
+  overflow-y: auto;
+  background:
+    linear-gradient(180deg, rgba(17, 31, 25, 0.72), rgba(9, 17, 13, 0.82));
+  border: 1px solid var(--line);
+  border-radius: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(206, 236, 218, 0.16) transparent;
+}
+.feed-list::-webkit-scrollbar { width: 8px; }
+.feed-list::-webkit-scrollbar-thumb { background: rgba(206, 236, 218, 0.14); border-radius: 999px; }
+.feed-post {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  min-width: 0;
+  border-radius: 17px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.055);
+  animation: bubble-in 0.22s ease both;
+}
+.feed-post.own {
+  background: linear-gradient(145deg, rgba(142, 240, 176, 0.17), rgba(142, 240, 176, 0.07));
+  border-color: rgba(142, 240, 176, 0.24);
+}
+.feed-post-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.feed-post-name { font-size: 0.82rem; font-weight: 650; color: var(--text); }
+.feed-post.own .feed-post-name { color: var(--accent); }
+.feed-post-time { font-size: 0.65rem; color: var(--faint); font-variant-numeric: tabular-nums; }
+.feed-post-text { overflow-wrap: anywhere; white-space: pre-wrap; font-size: 0.95rem; line-height: 1.45; }
+.feed-parts { display: flex; flex-direction: column; gap: 8px; min-width: 0; max-width: 100%; }
+.feed-part-image {
+  display: block; max-width: 100%; width: auto; height: auto; max-height: 360px;
+  object-fit: contain; border-radius: 12px; border: 1px solid var(--line); background: rgba(6, 14, 11, 0.55);
+}
+.feed-part-audio { display: block; width: 100%; max-width: 100%; min-height: 44px; }
+.feed-part-json {
+  margin: 0; padding: 10px; max-width: 100%;
+  border: 1px solid var(--line); border-radius: 12px; background: rgba(6, 14, 11, 0.55);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.78rem; line-height: 1.45;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.feed-post-actions { display: flex; gap: 8px; align-items: center; }
+.feed-post-actions button { min-height: 44px; padding: 6px 12px; font-size: 0.75rem; }
+.feed-replies {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0 0 0 12px;
+  border-left: 2px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.feed-reply { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.feed-reply-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.feed-reply-name { font-size: 0.76rem; color: var(--muted); font-weight: 650; }
+.feed-reply-text { overflow-wrap: anywhere; white-space: pre-wrap; font-size: 0.9rem; line-height: 1.42; color: var(--text); }
+.feed-reply-form { margin-top: 4px; border-radius: 18px; padding: 4px; }
+.feed-reply-form textarea { min-height: 44px; max-height: 96px; padding: 10px 11px; font-size: 0.9rem; }
+.feed-reply-form button { width: auto; min-width: 64px; min-height: 44px; height: 44px; padding: 0 14px; font-size: 0.82rem; }
+
+@media (max-width: 600px) {
+  .feed-screen { height: calc(100dvh - 28px); gap: 9px; }
+  .feed-list { padding: 12px; border-radius: 20px; }
+  .feed-controls { flex-wrap: nowrap; }
+  .feed-controls .preset-select { min-width: 0; max-width: 68vw; min-height: 44px; }
+  .feed-composer { gap: 4px; padding: 5px; }
+  .feed-composer textarea { padding: 10px 8px; }
+  .feed-composer .attach-btn { padding: 0 10px; }
+  .feed-post { padding: 11px 12px; }
+  .feed-replies { padding-left: 8px; }
+  .feed-attachment-audio { width: 96px; max-width: 32vw; }
+}
+@media (max-width: 380px) {
+  .feed-composer button.primary { min-width: 62px; padding: 0 12px; }
+  .feed-composer .attach-btn { padding: 0 8px; }
+  .feed-attachment { gap: 6px; padding: 5px 6px; }
 }

@@ -134,12 +134,36 @@ CREATE TABLE IF NOT EXISTS messages (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room, id);
+CREATE TABLE IF NOT EXISTS posts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  human_id TEXT NOT NULL,
+  parent_id INTEGER,
+  text TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_posts_created ON posts(created_at, id);
+CREATE INDEX IF NOT EXISTS idx_posts_parent ON posts(parent_id, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_posts_human ON posts(human_id, created_at);
+CREATE TABLE IF NOT EXISTS post_parts (
+  post_id INTEGER NOT NULL,
+  idx INTEGER NOT NULL,
+  mime TEXT NOT NULL,
+  content TEXT NOT NULL,
+  PRIMARY KEY (post_id, idx)
+);
+CREATE INDEX IF NOT EXISTS idx_post_parts_post ON post_parts(post_id);
 CREATE TABLE IF NOT EXISTS room_daily (
   day TEXT NOT NULL,
   room TEXT NOT NULL,
   human_id TEXT NOT NULL,
   PRIMARY KEY (day, room, human_id)
 );
+CREATE TABLE IF NOT EXISTS room_readers (
+  room TEXT NOT NULL,
+  human_id TEXT NOT NULL,
+  PRIMARY KEY (room, human_id)
+);
+CREATE INDEX IF NOT EXISTS idx_room_readers_human ON room_readers(human_id);
 CREATE TABLE IF NOT EXISTS chat_drafts (
   ws_id TEXT PRIMARY KEY,
   human_id TEXT NOT NULL,

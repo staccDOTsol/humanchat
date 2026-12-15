@@ -1,4 +1,8 @@
 import { SCHEMA, type SqlDb } from "./db";
+import {
+  authorRankStats, normalizeFeedPreset, rankFeed, vouchDegrees,
+  type AuthorRankStats, type FeedPreset, type LedgerEntry, type RankingHuman,
+} from "./feed";
 import { forkCommitment } from "./tickets";
 import {
   applyEdit, ctEqual, makeQuestions, nextUtcMidnight, randomId, utcDay,
@@ -68,6 +72,112 @@ export interface Credential {
   public_key: string;
   counter: number;
   created_at: number;
+}
+
+export interface PostPart {
+  mime: string;
+  mimeType: string;
+  content: string;
+}
+
+export interface FeedReply {
+  id: number;
+  author: string;
+  name: string;
+  text: string;
+  at: number;
+  parts: PostPart[];
+}
+
+export interface FeedPost {
+  id: number;
+  author: string;
+  name: string;
+  text: string;
+  at: number;
+  degree: number | null;
+  parts: PostPart[];
+  replies: FeedReply[];
+}
+
+export const ALLOWED_POST_MIMES = [
+  "text/plain",
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "audio/mpeg",
+  "audio/ogg",
+  "application/json",
+] as const;
+
+export type PostMime = (typeof ALLOWED_POST_MIMES)[number];
+
+const ALLOWED_MIME_SET = new Set<string>(ALLOWED_POST_MIMES);
+
+export const MAX_PART_BYTES = 64 * 1024;
+export const MAX_POST_BYTES = 128 * 1024;
+export const MAX_POST_PARTS = 32;
+
+const utf8 = new TextEncoder();
+
+function utf8Bytes(text: string): number {
+  return utf8.encode(text).length;
+}
+
+interface StoredPostPart {
+  mime: PostMime;
+  content: string;
+}
+
+function publicPart(part: StoredPostPart): PostPart {
+  return { mime: part.mime, mimeType: part.mime, content: part.content };
+}
+
+function normalizePostParts(
+  rawParts: unknown,
+  rawText: unknown,
+): { ok: true; parts: StoredPostPart[]; text: string } | { ok: false; reason: string } {
+  if (rawParts !== undefined) {
+    if (!Array.isArray(rawParts)) return { ok: false, reason: "parts" };
+    if (rawParts.length < 1) return { ok: false, reason: "length" };
+    if (rawParts.length > MAX_POST_PARTS) return { ok: false, reason: "parts" };
+    const parts: StoredPostPart[] = [];
+    let total = 0;
+    for (const item of rawParts) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return { ok: false, reason: "parts" };
+      const raw = item as Record<string, unknown>;
+      const rawMime = raw.mime ?? raw.mimeType ?? raw.type;
+      if (typeof rawMime !== "string") return { ok: false, reason: "bad_mime" };
+      const mime = rawMime.trim().toLowerCase();
+      if (!ALLOWED_MIME_SET.has(mime)) return { ok: false, reason: "bad_mime" };
+      const content = raw.content ?? raw.data;
+      if (typeof content !== "string" || content.length < 1) return { ok: false, reason: "length" };
+      const bytes = utf8Bytes(content);
+      if (bytes > MAX_PART_BYTES) return { ok: false, reason: "part_size" };
+      total += bytes;
+      if (total > MAX_POST_BYTES) return { ok: false, reason: "post_size" };
+      parts.push({ mime: mime as PostMime, content });
+    }
+    if (parts.every((p) => p.mime === "text/plain" && p.content.trim().length === 0)) {
+      return { ok: false, reason: "length" };
+    }
+    const text = parts
+      .filter((p) => p.mime === "text/plain")
+      .map((p) => p.content.trim())
+      .filter((t) => t.length > 0)
+      .join("\n");
+    return { ok: true, parts, text };
+  }
+  if (typeof rawText !== "string") return { ok: false, reason: "length" };
+  const text = rawText.trim();
+  if (text.length < 1 || text.length > 280) return { ok: false, reason: "length" };
+  if (utf8Bytes(text) > MAX_PART_BYTES) return { ok: false, reason: "length" };
+  return { ok: true, parts: [{ mime: "text/plain", content: text }], text };
+}
+
+function isPublicPartList(parts: PostPart[]): boolean {
+  return parts.length > 0;
 }
 
 export class StoreError extends Error {
@@ -362,15 +472,31 @@ export class Store {
         `SELECT DISTINCT m2.human_id AS human_id
          FROM messages m1
          JOIN messages m2 ON m2.room = m1.room
-         WHERE m1.human_id = ? AND m2.human_id != ?`,
-        humanId, humanId,
+         WHERE m1.human_id = ? AND m2.human_id != ?
+         UNION
+         SELECT DISTINCT rr.human_id AS human_id
+         FROM room_readers rr
+         WHERE rr.human_id != ?
+           AND rr.room IN (
+             SELECT room FROM room_daily WHERE human_id = ?
+             UNION
+             SELECT room FROM messages WHERE human_id = ?
+           )`,
+        humanId, humanId, humanId, humanId, humanId,
       );
       for (const c of consumers) {
         const row = this.human(c.human_id);
         if (row && row.status !== "removed") touch(c.human_id);
       }
       // People this human vouched for trusted through that vouch.
-      const vouched = this.db.all<{ id: string }>("SELECT id FROM humans WHERE voucher_id = ? AND status != 'removed'", humanId);
+      const vouched = this.db.all<{ id: string }>(
+        `SELECT id FROM humans WHERE voucher_id = ? AND status != 'removed'
+         UNION
+         SELECT h.id AS id FROM vouch_codes vc
+         JOIN humans h ON h.id = vc.used_by
+         WHERE vc.voucher_id = ? AND h.status != 'removed'`,
+        humanId, humanId,
+      );
       for (const v of vouched) touch(v.id);
 
       let ancestorId = h.voucher_id;
@@ -835,10 +961,15 @@ export class Store {
   }
 
   // ---- chat ----
-  history(room: string): { id: number; room: string; author: string; name: string; text: string; at: number }[] {
+  recordRoomReader(humanId: string, room: string): void {
+    this.db.run("INSERT OR IGNORE INTO room_readers(room, human_id) VALUES (?, ?)", room, humanId);
+  }
+
+  history(room: string, readerId?: string): { id: number; room: string; author: string; name: string; text: string; at: number }[] {
     const rows = this.db.all<{ id: number; room: string; human_id: string; name: string; text: string; created_at: number }>(
       "SELECT id, room, human_id, name, text, created_at FROM messages WHERE room = ? ORDER BY id DESC LIMIT 200", room,
     );
+    if (readerId) this.recordRoomReader(readerId, room);
     return rows.reverse().map((r) => ({ id: r.id, room: r.room, author: r.human_id, name: r.name, text: r.text, at: r.created_at }));
   }
 
@@ -856,6 +987,7 @@ export class Store {
       this.db.run("INSERT INTO messages(room, human_id, name, text, created_at) VALUES (?, ?, ?, ?, ?)", room, humanId, h.name, text, now);
       id = Number(this.db.all<{ id: number }>("SELECT last_insert_rowid() AS id")[0]!.id);
       this.db.run("INSERT OR IGNORE INTO room_daily(day, room, human_id) VALUES (?, ?, ?)", day, room, humanId);
+      this.recordRoomReader(humanId, room);
       this.db.run(
         "DELETE FROM messages WHERE room = ? AND id NOT IN (SELECT id FROM messages WHERE room = ? ORDER BY id DESC LIMIT 200)",
         room, room,
@@ -890,6 +1022,162 @@ export class Store {
   applyDraftEdit(text: string, at: number, del: number, ins: string): string | null {
     if (typeof ins !== "string" || text.length + ins.length - del > 500) return null;
     return applyEdit(text, at, del, ins);
+  }
+
+  // ---- public feed (all signed-in humans see every post) ----
+  addPost(
+    humanId: string,
+    rawText: unknown,
+    rawParentId: unknown,
+    now: number,
+    rawParts?: unknown,
+  ):
+    | {
+      ok: true;
+      post: {
+        id: number; author: string; name: string; text: string; at: number;
+        parentId: number | null; parts: PostPart[];
+      };
+    }
+    | { ok: false; reason: string } {
+    const h = this.human(humanId);
+    if (!h || (h.status !== "probation" && h.status !== "proven")) return { ok: false, reason: "auth" };
+    const normalized = normalizePostParts(rawParts, rawText);
+    if (!normalized.ok) return normalized;
+    const { parts, text } = normalized;
+    let parentId: number | null = null;
+    if (rawParentId !== null && rawParentId !== undefined) {
+      if (typeof rawParentId !== "number" || !Number.isInteger(rawParentId)) return { ok: false, reason: "bad_parent" };
+      const parent = this.db.all<{ id: number; parent_id: number | null; status: string }>(
+        "SELECT p.id, p.parent_id, h.status FROM posts p JOIN humans h ON h.id = p.human_id WHERE p.id = ?",
+        rawParentId,
+      )[0];
+      if (!parent || parent.status === "removed") return { ok: false, reason: "bad_parent" };
+      if (parent.parent_id !== null) {
+        const root = this.db.all<{ id: number; status: string }>(
+          "SELECT p.id, h.status FROM posts p JOIN humans h ON h.id = p.human_id WHERE p.id = ?",
+          parent.parent_id,
+        )[0];
+        if (!root || root.status === "removed") return { ok: false, reason: "bad_parent" };
+        parentId = root.id;
+      } else {
+        parentId = parent.id;
+      }
+    }
+    const recent = Number(this.db.all<{ c: number }>(
+      "SELECT COUNT(*) AS c FROM posts WHERE human_id = ? AND created_at > ?",
+      humanId, now - 60000,
+    )[0]?.c ?? 0);
+    if (recent >= 30) return { ok: false, reason: "rate" };
+    let id = 0;
+    this.db.tx(() => {
+      this.db.run(
+        "INSERT INTO posts(human_id, parent_id, text, created_at) VALUES (?, ?, ?, ?)",
+        humanId, parentId, text, now,
+      );
+      id = Number(this.db.all<{ id: number }>("SELECT last_insert_rowid() AS id")[0]!.id);
+      for (let i = 0; i < parts.length; i++) {
+        this.db.run(
+          "INSERT INTO post_parts(post_id, idx, mime, content) VALUES (?, ?, ?, ?)",
+          id, i, parts[i].mime, parts[i].content,
+        );
+      }
+    });
+    return {
+      ok: true,
+      post: {
+        id,
+        author: humanId,
+        name: h.name,
+        text,
+        at: now,
+        parentId,
+        parts: parts.map(publicPart),
+      },
+    };
+  }
+
+  private partsForPosts(posts: { id: number; text: string }[]): Map<number, PostPart[]> {
+    const byPost = new Map<number, PostPart[]>();
+    if (!posts.length) return byPost;
+    const placeholders = posts.map(() => "?").join(",");
+    const rows = this.db.all<{ post_id: number; mime: string; content: string }>(
+      `SELECT post_id, mime, content FROM post_parts
+       WHERE post_id IN (${placeholders}) ORDER BY post_id ASC, idx ASC`,
+      ...posts.map((p) => p.id),
+    );
+    for (const row of rows) {
+      const part: PostPart = { mime: row.mime, mimeType: row.mime, content: row.content };
+      const list = byPost.get(row.post_id);
+      if (list) list.push(part);
+      else byPost.set(row.post_id, [part]);
+    }
+    for (const post of posts) {
+      const existing = byPost.get(post.id);
+      if (existing && isPublicPartList(existing)) continue;
+      if (post.text.length > 0) {
+        byPost.set(post.id, [{ mime: "text/plain", mimeType: "text/plain", content: post.text }]);
+      } else {
+        byPost.set(post.id, []);
+      }
+    }
+    return byPost;
+  }
+
+  feed(viewerId: string, limit = 200, now = Date.now(), preset: FeedPreset = "default"): FeedPost[] {
+    const requested = normalizeFeedPreset(preset);
+    const humans = this.db.all<RankingHuman>("SELECT id, voucher_id, status FROM humans");
+    const degrees = vouchDegrees(viewerId, humans);
+    const rows = this.db.all<{ id: number; author: string; name: string; text: string; created_at: number }>(
+      `SELECT p.id, p.human_id AS author, h.name, p.text, p.created_at
+       FROM posts p JOIN humans h ON h.id = p.human_id
+       WHERE p.parent_id IS NULL AND h.status != 'removed'`,
+    );
+    const ledger = this.db.all<LedgerEntry>("SELECT human_id, delta, created_at FROM ledger");
+    const stats = new Map<string, AuthorRankStats>();
+    for (const row of rows) {
+      if (stats.has(row.author)) continue;
+      stats.set(row.author, authorRankStats(row.author, humans, ledger, now));
+    }
+    const ranked = rankFeed(rows, degrees, stats, requested).slice(0, limit);
+    const partsByPost = this.partsForPosts(ranked);
+    const repliesByParent = new Map<number, FeedReply[]>();
+    if (ranked.length) {
+      const placeholders = ranked.map(() => "?").join(",");
+      const replyRows = this.db.all<{
+        id: number; parent_id: number; author: string; name: string; text: string; created_at: number;
+      }>(
+        `SELECT p.id, p.parent_id, p.human_id AS author, h.name, p.text, p.created_at
+         FROM posts p JOIN humans h ON h.id = p.human_id
+         WHERE p.parent_id IN (${placeholders}) AND h.status != 'removed'
+         ORDER BY p.created_at ASC, p.id ASC`,
+        ...ranked.map((p) => p.id),
+      );
+      const replyParts = this.partsForPosts(replyRows);
+      for (const r of replyRows) {
+        const list = repliesByParent.get(r.parent_id);
+        const reply: FeedReply = {
+          id: r.id,
+          author: r.author,
+          name: r.name,
+          text: r.text,
+          at: r.created_at,
+          parts: replyParts.get(r.id) ?? [],
+        };
+        if (list) list.push(reply);
+        else repliesByParent.set(r.parent_id, [reply]);
+      }
+    }
+    return ranked.map((p) => ({
+      id: p.id,
+      author: p.author,
+      name: p.name,
+      text: p.text,
+      at: p.created_at,
+      degree: p.degree,
+      parts: partsByPost.get(p.id) ?? [],
+      replies: repliesByParent.get(p.id) ?? [],
+    }));
   }
 
   // ---- pseudonym ----

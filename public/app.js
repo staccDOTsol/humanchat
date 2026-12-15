@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  var views = ["loading", "landing", "join", "login", "interview", "dispute", "chat", "doors", "gone"];
+  var views = ["loading", "landing", "join", "login", "interview", "dispute", "chat", "feed", "doors", "gone"];
   var me = null;
   var joinCode = "";
   var chatWs = null;
@@ -15,6 +15,25 @@
   var interviewTimerId = null;
   var interviewQuestionIndex = 0;
   var interviewRetryBusy = false;
+  var FEED_PRESET_KEY = "humanchat.feedPreset";
+  var FEED_PRESETS = [
+    { value: "default", label: "Default" },
+    { value: "newest", label: "Newest" },
+    { value: "closest", label: "Closest" },
+    { value: "standing", label: "Standing" },
+    { value: "any", label: "Any distance" },
+    { value: "all", label: "All posts" },
+    { value: "hot", label: "Hot" },
+    { value: "new", label: "New" }
+  ];
+  var FEED_ALLOWED_MIMES = [
+    "text/plain", "image/png", "image/jpeg", "image/webp",
+    "image/gif", "audio/mpeg", "audio/ogg", "application/json"
+  ];
+  var FEED_MAX_PART_BYTES = 64 * 1024;
+  var FEED_MAX_POST_BYTES = 128 * 1024;
+  var feedAttachments = [];
+  var feedPreset = readStoredFeedPreset();
 
   function el(id) { return document.getElementById(id); }
 
@@ -321,7 +340,8 @@
       try { data = JSON.parse(ev.data); } catch (e) { return; }
       if (data.type === "question") {
         interviewQuestionIndex = data.index;
-        el("interview-step").textContent = String(data.index + 1) + " / 3";
+        var step = el("interview-step") || document.querySelector('[data-testid="interview-step"]');
+        if (step) step.textContent = String(data.index + 1) + " / 3";
         updateInterviewProgress(data.index);
         el("interview-question").textContent = data.question;
         setMsg("interview-status", "Type your answer.");
@@ -870,6 +890,452 @@
     chatWs.send(JSON.stringify({ type: "edit", at: at, del: del, ins: ins }));
   }
 
+  // ---- public feed ----
+  function normalizeFeedPreset(value) {
+    for (var i = 0; i < FEED_PRESETS.length; i++) {
+      if (FEED_PRESETS[i].value === value) return value;
+    }
+    return "default";
+  }
+
+  function readStoredFeedPreset() {
+    try {
+      var stored = window.localStorage.getItem(FEED_PRESET_KEY);
+      return stored ? normalizeFeedPreset(stored) : "default";
+    } catch (e) {
+      return "default";
+    }
+  }
+
+  function storeFeedPreset(value) {
+    try { window.localStorage.setItem(FEED_PRESET_KEY, value); } catch (e) {}
+  }
+
+  function syncFeedPresetControls() {
+    var ids = ["feed-preset", "chat-advanced-feed-preset"];
+    for (var i = 0; i < ids.length; i++) {
+      var node = el(ids[i]);
+      if (node) node.value = feedPreset;
+    }
+  }
+
+  function setFeedPreset(value, reloadFeed) {
+    feedPreset = normalizeFeedPreset(value);
+    storeFeedPreset(feedPreset);
+    syncFeedPresetControls();
+    if (reloadFeed && location.pathname === "/feed") loadFeed();
+  }
+
+  function buildPresetSelect(id, testid, labelText) {
+    var select = document.createElement("select");
+    select.id = id;
+    select.className = "preset-select";
+    select.setAttribute("data-testid", testid);
+    select.setAttribute("aria-label", labelText);
+    for (var i = 0; i < FEED_PRESETS.length; i++) {
+      var option = document.createElement("option");
+      option.value = FEED_PRESETS[i].value;
+      option.textContent = FEED_PRESETS[i].label;
+      select.appendChild(option);
+    }
+    select.value = feedPreset;
+    select.addEventListener("change", function () {
+      setFeedPreset(select.value, false);
+    });
+    return select;
+  }
+
+  function appendFeedPresetControl(panel) {
+    var row = document.createElement("div");
+    row.className = "advanced-row advanced-preset-row";
+    var label = document.createElement("label");
+    label.className = "advanced-label";
+    label.setAttribute("for", "chat-advanced-feed-preset");
+    label.textContent = "Feed order";
+    row.appendChild(label);
+    row.appendChild(buildPresetSelect("chat-advanced-feed-preset", "chat-advanced-feed-preset", "Feed order"));
+    panel.appendChild(row);
+  }
+
+  function postMsgFor(code) {
+    if (code === "length") return "Keep it under 280.";
+    if (code === "bad_parent") return "That post is gone.";
+    if (code === "bad_mime") return "That file type is not supported.";
+    if (code === "part_size") return "Each part must be under 64 KB.";
+    if (code === "post_size") return "Parts together must be under 128 KB.";
+    if (code === "parts") return "Too many parts.";
+    return msgFor(code);
+  }
+
+  function isAllowedFeedMime(mime) {
+    for (var i = 0; i < FEED_ALLOWED_MIMES.length; i++) {
+      if (FEED_ALLOWED_MIMES[i] === mime) return true;
+    }
+    return false;
+  }
+
+  function utf8Bytes(text) {
+    try { return new TextEncoder().encode(text).length; } catch (e) { return text.length; }
+  }
+
+  function bytesToBase64(bytes) {
+    var chunks = [];
+    var chunk = 0x8000;
+    for (var i = 0; i < bytes.length; i += chunk) {
+      chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk)));
+    }
+    return btoa(chunks.join(""));
+  }
+
+  function feedMimeForFile(file) {
+    var mime = String(file.type || "").toLowerCase();
+    if (mime) return mime;
+    var name = String(file.name || "").toLowerCase();
+    var dot = name.lastIndexOf(".");
+    var ext = dot >= 0 ? name.slice(dot + 1) : "";
+    if (ext === "txt") return "text/plain";
+    if (ext === "png") return "image/png";
+    if (ext === "jpg" || ext === "jpeg") return "image/jpeg";
+    if (ext === "webp") return "image/webp";
+    if (ext === "gif") return "image/gif";
+    if (ext === "mp3") return "audio/mpeg";
+    if (ext === "ogg") return "audio/ogg";
+    if (ext === "json") return "application/json";
+    return "";
+  }
+
+  function partDataUrl(mime, content) {
+    return "data:" + mime + ";base64," + content;
+  }
+
+  function readFeedFile(file) {
+    return new Promise(function (resolve, reject) {
+      var mime = feedMimeForFile(file);
+      if (!isAllowedFeedMime(mime)) { reject({ code: "bad_mime" }); return; }
+      if (file.size > FEED_MAX_PART_BYTES) { reject({ code: "part_size" }); return; }
+      var reader = new FileReader();
+      reader.onerror = function () { reject(new Error("read")); };
+      if (mime === "text/plain" || mime === "application/json") {
+        reader.onload = function () {
+          var content = String(reader.result || "");
+          if (!content) { reject({ code: "length" }); return; }
+          resolve({ mime: mime, content: content, name: String(file.name || mime) });
+        };
+        reader.readAsText(file);
+      } else {
+        reader.onload = function () {
+          var bytes = new Uint8Array(reader.result);
+          resolve({ mime: mime, content: bytesToBase64(bytes), name: String(file.name || mime) });
+        };
+        reader.readAsArrayBuffer(file);
+      }
+    });
+  }
+
+  function feedAttachmentBytes() {
+    var total = 0;
+    for (var i = 0; i < feedAttachments.length; i++) total += utf8Bytes(feedAttachments[i].content);
+    return total;
+  }
+
+  function renderFeedAttachments() {
+    var box = el("feed-attachments");
+    if (!box) return;
+    while (box.firstChild) box.removeChild(box.firstChild);
+    box.hidden = feedAttachments.length === 0;
+    for (var i = 0; i < feedAttachments.length; i++) {
+      (function (attachment, index) {
+        var row = document.createElement("div");
+        row.className = "feed-attachment";
+        row.setAttribute("data-testid", "feed-attachment");
+        if (attachment.mime.indexOf("image/") === 0) {
+          var img = document.createElement("img");
+          img.className = "feed-attachment-thumb";
+          img.alt = "";
+          img.src = partDataUrl(attachment.mime, attachment.content);
+          row.appendChild(img);
+        } else if (attachment.mime.indexOf("audio/") === 0) {
+          var audio = document.createElement("audio");
+          audio.className = "feed-attachment-audio";
+          audio.controls = true;
+          audio.preload = "metadata";
+          audio.src = partDataUrl(attachment.mime, attachment.content);
+          row.appendChild(audio);
+        }
+        var label = document.createElement("span");
+        label.className = "feed-attachment-name";
+        label.textContent = attachment.name;
+        row.appendChild(label);
+        var remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "secondary feed-attachment-remove";
+        remove.setAttribute("data-testid", "feed-attachment-remove");
+        remove.textContent = "Remove";
+        remove.addEventListener("click", function () {
+          feedAttachments.splice(index, 1);
+          renderFeedAttachments();
+        });
+        row.appendChild(remove);
+        box.appendChild(row);
+      })(feedAttachments[i], i);
+    }
+  }
+
+  function addFeedFiles(fileList) {
+    var files = [];
+    for (var i = 0; i < fileList.length; i++) files.push(fileList[i]);
+    if (!files.length) return;
+    Promise.all(files.map(readFeedFile)).then(function (items) {
+      for (var j = 0; j < items.length; j++) {
+        var content = items[j].content;
+        if (feedAttachmentBytes() + utf8Bytes(content) > FEED_MAX_POST_BYTES) {
+          setMsg("feed-msg", postMsgFor("post_size"), true);
+          renderFeedAttachments();
+          return;
+        }
+        feedAttachments.push(items[j]);
+      }
+      renderFeedAttachments();
+      setMsg("feed-msg", "");
+    }).catch(function (err) {
+      setMsg("feed-msg", postMsgFor(err && err.code ? err.code : "error"), true);
+    });
+  }
+
+  function appendFeedContent(parent, parts, fallbackText, isReply) {
+    var list = Array.isArray(parts) ? parts : [];
+    var textClass = isReply ? "feed-reply-text" : "feed-post-text";
+    var textTestId = isReply ? "feed-reply-text" : "feed-post-text";
+    if (!list.length) {
+      if (fallbackText) {
+        var plain = document.createElement("span");
+        plain.className = textClass;
+        plain.setAttribute("data-testid", textTestId);
+        plain.textContent = fallbackText;
+        parent.appendChild(plain);
+      }
+      return;
+    }
+    var wrap = document.createElement("div");
+    wrap.className = "feed-parts";
+    wrap.setAttribute("data-testid", isReply ? "feed-reply-parts" : "feed-post-parts");
+    for (var i = 0; i < list.length; i++) {
+      var part = list[i] || {};
+      var mime = String(part.mime || part.mimeType || "").toLowerCase();
+      var content = typeof part.content === "string" ? part.content : "";
+      if (mime === "text/plain") {
+        var text = document.createElement("span");
+        text.className = textClass;
+        text.setAttribute("data-testid", textTestId);
+        text.textContent = content;
+        wrap.appendChild(text);
+      } else if (mime === "application/json") {
+        var pre = document.createElement("pre");
+        pre.className = "feed-part-json";
+        pre.setAttribute("data-testid", "feed-part-json");
+        pre.textContent = content;
+        wrap.appendChild(pre);
+      } else if (mime.indexOf("image/") === 0) {
+        var img = document.createElement("img");
+        img.className = "feed-part-image";
+        img.setAttribute("data-testid", "feed-part-image");
+        img.alt = "Shared image";
+        img.loading = "lazy";
+        img.src = partDataUrl(mime, content);
+        wrap.appendChild(img);
+      } else if (mime.indexOf("audio/") === 0) {
+        var audio = document.createElement("audio");
+        audio.className = "feed-part-audio";
+        audio.setAttribute("data-testid", "feed-part-audio");
+        audio.controls = true;
+        audio.preload = "metadata";
+        audio.src = partDataUrl(mime, content);
+        wrap.appendChild(audio);
+      }
+    }
+    parent.appendChild(wrap);
+  }
+
+  function appendFeedReply(list, reply) {
+    var li = document.createElement("li");
+    li.className = "feed-reply";
+    li.setAttribute("data-testid", "feed-reply");
+    li.setAttribute("data-reply-id", String(reply.id));
+    var top = document.createElement("div");
+    top.className = "feed-reply-top";
+    var name = document.createElement("span");
+    name.className = "feed-reply-name";
+    name.setAttribute("data-testid", "feed-reply-name");
+    name.textContent = reply.name;
+    top.appendChild(name);
+    var timeText = shortTime(reply.at);
+    if (timeText) {
+      var time = document.createElement("span");
+      time.className = "feed-post-time";
+      time.textContent = timeText;
+      top.appendChild(time);
+    }
+    li.appendChild(top);
+    appendFeedContent(li, reply.parts, reply.text, true);
+    list.appendChild(li);
+  }
+
+  function appendFeedPost(post) {
+    var list = el("feed-list");
+    var li = document.createElement("li");
+    var own = !!(me && post.author === me.id);
+    li.className = own ? "feed-post own" : "feed-post";
+    li.setAttribute("data-testid", "feed-post");
+    li.setAttribute("data-post-id", String(post.id));
+
+    var top = document.createElement("div");
+    top.className = "feed-post-top";
+    var avatar = document.createElement("span");
+    avatar.className = "msg-avatar";
+    avatar.setAttribute("aria-hidden", "true");
+    avatar.textContent = String(post.name || "?").trim().charAt(0) || "?";
+    top.appendChild(avatar);
+    var name = document.createElement("span");
+    name.className = "feed-post-name";
+    name.setAttribute("data-testid", "feed-post-name");
+    name.textContent = post.name;
+    top.appendChild(name);
+    var timeText = shortTime(post.at);
+    if (timeText) {
+      var time = document.createElement("span");
+      time.className = "feed-post-time";
+      time.textContent = timeText;
+      top.appendChild(time);
+    }
+    li.appendChild(top);
+
+    appendFeedContent(li, post.parts, post.text, false);
+
+    var actions = document.createElement("div");
+    actions.className = "feed-post-actions";
+    var replyBtn = document.createElement("button");
+    replyBtn.type = "button";
+    replyBtn.className = "secondary";
+    replyBtn.setAttribute("data-testid", "feed-reply-btn");
+    replyBtn.setAttribute("aria-expanded", "false");
+    replyBtn.textContent = "Reply";
+    actions.appendChild(replyBtn);
+    li.appendChild(actions);
+
+    var replies = post.replies || [];
+    if (replies.length) {
+      var replyList = document.createElement("ul");
+      replyList.className = "feed-replies";
+      replyList.setAttribute("data-testid", "feed-replies");
+      for (var i = 0; i < replies.length; i++) appendFeedReply(replyList, replies[i]);
+      li.appendChild(replyList);
+    }
+
+    var form = document.createElement("form");
+    form.className = "composer feed-reply-form";
+    form.hidden = true;
+    form.setAttribute("autocomplete", "off");
+    var inputId = "feed-reply-input-" + String(post.id);
+    var label = document.createElement("label");
+    label.className = "sr-only";
+    label.setAttribute("for", inputId);
+    label.textContent = "Reply to " + String(post.name || "post");
+    var replyInput = document.createElement("textarea");
+    replyInput.id = inputId;
+    replyInput.setAttribute("data-testid", "feed-reply-input");
+    replyInput.rows = 1;
+    replyInput.maxLength = 280;
+    replyInput.placeholder = "Write a reply";
+    replyInput.spellcheck = false;
+    replyInput.setAttribute("aria-label", "Reply to " + String(post.name || "post"));
+    var replySend = document.createElement("button");
+    replySend.type = "submit";
+    replySend.className = "secondary";
+    replySend.setAttribute("data-testid", "feed-reply-send-btn");
+    replySend.textContent = "Send reply";
+    form.appendChild(label);
+    form.appendChild(replyInput);
+    form.appendChild(replySend);
+    li.appendChild(form);
+
+    replyBtn.addEventListener("click", function () {
+      form.hidden = !form.hidden;
+      replyBtn.setAttribute("aria-expanded", form.hidden ? "false" : "true");
+      if (!form.hidden) {
+        try { replyInput.focus(); } catch (e) {}
+      }
+    });
+    replyInput.addEventListener("input", function () {
+      autoGrow(replyInput, 96);
+    });
+    form.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var replyText = replyInput.value;
+      if (!replyText.trim()) {
+        setMsg("feed-msg", "Write a reply first.", true);
+        return;
+      }
+      replySend.disabled = true;
+      setMsg("feed-msg", "");
+      api("/api/posts", { text: replyText, parentId: post.id }).then(function () {
+        return loadFeed();
+      }).then(function () {
+        setMsg("feed-msg", "Reply sent.");
+      }).catch(function (err) {
+        replySend.disabled = false;
+        setMsg("feed-msg", postMsgFor(err && err.code), true);
+      });
+    });
+
+    list.appendChild(li);
+  }
+
+  function renderFeed(posts) {
+    var list = el("feed-list");
+    while (list.firstChild) list.removeChild(list.firstChild);
+    var empty = el("feed-empty");
+    if (empty) empty.hidden = !!(posts && posts.length);
+    if (!posts) return;
+    for (var i = 0; i < posts.length; i++) appendFeedPost(posts[i]);
+    list.scrollTop = 0;
+  }
+
+  function loadFeed() {
+    var feedUrl = "/api/feed";
+    return api(feedUrl + "?preset=" + encodeURIComponent(feedPreset)).then(function (data) {
+      renderFeed(data.posts || []);
+      el("feed-input").disabled = false;
+      el("feed-post-btn").disabled = false;
+      return data;
+    }).catch(function (err) {
+      el("feed-input").disabled = true;
+      el("feed-post-btn").disabled = true;
+      if (err && err.status === 401) { location.href = "/login"; return; }
+      if (err && err.code === "not_allowed") {
+        loadMe().then(function (human) { if (human) routeByStatus(human.status); });
+        return;
+      }
+      setMsg("feed-msg", postMsgFor(err && err.code), true);
+    });
+  }
+
+  function startFeed() {
+    show("feed");
+    syncFeedPresetControls();
+    el("feed-input").disabled = true;
+    el("feed-post-btn").disabled = true;
+    setMsg("feed-msg", "");
+    loadMe().then(function (human) {
+      if (!human) { location.href = "/login"; return; }
+      if (human.status === "removed") { show("gone"); return; }
+      if (human.status !== "probation" && human.status !== "proven") { routeByStatus(human.status); return; }
+      el("feed-name").textContent = human.name;
+      el("feed-standing").textContent = String(human.standing);
+      renderFeed([]);
+      loadFeed();
+    });
+  }
+
   // ---- advanced panel (chat screen only) ----
   function advRow(panel, label, value, mono) {
     var row = document.createElement("div");
@@ -933,6 +1399,8 @@
     }
 
     advRow(panel, "Shared balance", data.sharedBalance && data.sharedBalance.available ? "Available" : "Not available");
+
+    appendFeedPresetControl(panel);
   }
 
   function loadAdvanced() {
@@ -950,6 +1418,7 @@
       err.className = "advanced-note";
       err.textContent = "Not available right now.";
       panel.appendChild(err);
+      appendFeedPresetControl(panel);
     });
   }
 
@@ -1009,6 +1478,60 @@
       });
     });
 
+    el("chat-feed-btn").addEventListener("click", function () { location.href = "/feed"; });
+    el("feed-back").addEventListener("click", function () { location.href = "/chat"; });
+    el("feed-preset").value = feedPreset;
+    el("feed-preset").addEventListener("change", function () {
+      setFeedPreset(el("feed-preset").value, true);
+    });
+    el("feed-input").addEventListener("input", function () {
+      autoGrow(el("feed-input"), 112);
+    });
+    el("feed-attach-btn").addEventListener("click", function () {
+      el("feed-files").click();
+    });
+    el("feed-files").addEventListener("change", function () {
+      addFeedFiles(el("feed-files").files || []);
+      el("feed-files").value = "";
+    });
+    el("feed-form").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var input = el("feed-input");
+      var btn = el("feed-post-btn");
+      if (btn.disabled) return;
+      var text = input.value;
+      if (!text.trim() && feedAttachments.length === 0) {
+        setMsg("feed-msg", "Write something first.", true);
+        return;
+      }
+      btn.disabled = true;
+      setMsg("feed-msg", "");
+      var payload;
+      if (feedAttachments.length === 0) {
+        payload = { text: text };
+      } else {
+        var parts = [];
+        if (text.trim()) parts.push({ mime: "text/plain", content: text.trim() });
+        for (var i = 0; i < feedAttachments.length; i++) {
+          parts.push({ mime: feedAttachments[i].mime, content: feedAttachments[i].content });
+        }
+        payload = { parts: parts };
+      }
+      api("/api/posts", payload).then(function () {
+        input.value = "";
+        input.style.height = "";
+        feedAttachments = [];
+        var filesInput = el("feed-files");
+        if (filesInput) filesInput.value = "";
+        renderFeedAttachments();
+        return loadFeed();
+      }).then(function () {
+        if (!el("feed-input").disabled) setMsg("feed-msg", "Posted.");
+      }).catch(function (err) {
+        btn.disabled = false;
+        setMsg("feed-msg", postMsgFor(err && err.code), true);
+      });
+    });
     el("chat-advanced-btn").addEventListener("click", function () {
       var panel = el("chat-advanced-panel");
       var open = panel.hidden;
@@ -1077,6 +1600,7 @@
     if (path === "/interview") { startInterview(); return; }
     if (path === "/dispute") { showDispute(); return; }
     if (path === "/chat") { startChat(); return; }
+    if (path === "/feed") { startFeed(); return; }
     if (path === "/doors") { startDoors(); return; }
     loadMe().then(function (human) {
       if (human && human.status !== "removed") { routeByStatus(human.status); return; }

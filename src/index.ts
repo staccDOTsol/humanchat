@@ -1,4 +1,5 @@
 import { cfDb } from "./db";
+import { normalizeFeedPreset } from "./feed";
 import { Store, StoreError, type Human } from "./store";
 import {
   makePseudonym, ipPrefix, randomB64u, randomId, rebuild, typingFloor, looksScripted,
@@ -289,6 +290,14 @@ export class Ledger implements DurableObject {
           if (!sess) return fail("auth", 401);
           return json({ ok: true, ...store.advancedFor(sess.human.id, now) });
         }
+        case "GET /api/feed":
+        case "GET /api/posts": {
+          const sess = await this.sessionFrom(request, store, now);
+          if (!sess) return fail("auth", 401);
+          if (sess.human.status !== "probation" && sess.human.status !== "proven") return fail("not_allowed", 403);
+          const preset = normalizeFeedPreset(new URL(request.url).searchParams.get("preset"));
+          return json({ ok: true, posts: store.feed(sess.human.id, 200, now, preset) });
+        }
         case "POST /api/join/options": {
           const code = typeof body.code === "string" ? body.code.trim() : "";
           if (!code || code.length > 256) return fail("invalid_code", 400);
@@ -482,6 +491,23 @@ export class Ledger implements DurableObject {
           if (!res.ok) return fail(res.error, res.error === "once" ? 409 : 400);
           return json({ ok: true, name });
         }
+        case "POST /api/posts":
+        case "POST /api/feed": {
+          const sess = await this.sessionFrom(request, store, now);
+          if (!sess) return fail("auth", 401);
+          if (sess.human.status !== "probation" && sess.human.status !== "proven") return fail("not_allowed", 403);
+          const parent = body.parentId ?? body.parent_id ?? body.replyTo ?? null;
+          let rawParts = body.parts;
+          if (rawParts === undefined && (body.mime !== undefined || body.mimeType !== undefined || body.type !== undefined)) {
+            rawParts = [{ mime: body.mime ?? body.mimeType ?? body.type, content: body.content ?? body.data }];
+          }
+          const res = store.addPost(sess.human.id, body.text, parent, now, rawParts);
+          if (!res.ok) {
+            const status = res.reason === "rate" ? 429 : res.reason === "auth" ? 401 : 400;
+            return fail(res.reason, status);
+          }
+          return json({ ok: true, post: res.post });
+        }
         case "POST /api/vouch": {
           const sess = await this.sessionFrom(request, store, now);
           if (!sess) return fail("auth", 401);
@@ -661,7 +687,7 @@ export class Ledger implements DurableObject {
           freshUntil: sess.freshUntil,
           fresh: sess.freshUntil > now,
         },
-        messages: store.history("lounge"),
+        messages: store.history("lounge", sess.human.id),
       });
     } else {
       const iv = store.getInterview(interviewId!)!;
@@ -784,7 +810,7 @@ export class Ledger implements DurableObject {
       store.deleteChatDraft(att.wsId);
       att.room = room;
       ws.serializeAttachment(att);
-      safeSend(ws, { type: "joined", room, messages: store.history(room) });
+      safeSend(ws, { type: "joined", room, messages: store.history(room, att.humanId) });
       return;
     }
 
@@ -1066,7 +1092,7 @@ export default {
       const id = env.LEDGER.idFromName("main");
       return env.LEDGER.get(id).fetch(request);
     }
-    if (path === "/" || path === "/login" || path === "/interview" || path === "/dispute" || path === "/chat" || path === "/doors" || path.startsWith("/v/")) {
+    if (path === "/" || path === "/login" || path === "/interview" || path === "/dispute" || path === "/chat" || path === "/feed" || path === "/doors" || path.startsWith("/v/")) {
       if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method Not Allowed", { status: 405 });
       const indexUrl = new URL("/index.html", url);
       return harden(await env.ASSETS.fetch(new Request(indexUrl.toString(), {
