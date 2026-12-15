@@ -4,7 +4,10 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const net = require('node:net');
 const lib = require('../src/main/lib');
+const tor = require('../src/main/tor');
+const rails = require('../src/main/rails');
 
 const ROOT = path.resolve(__dirname, '..');
 const ORIGIN = 'https://humanchat.fyi';
@@ -151,8 +154,51 @@ test('isExternalAllowed restricts external opens', () => {
   assert.equal(lib.isExternalAllowed('http://example.com/', LOCAL), false);
 });
 
+test('loopback origins are local while production origins require Tor', () => {
+  assert.equal(lib.isLoopbackOrigin('http://127.0.0.1:8787'), true);
+  assert.equal(lib.isLoopbackOrigin('http://localhost:3000'), true);
+  assert.equal(lib.isLoopbackOrigin('https://humanchat.fyi'), false);
+  assert.equal(lib.isLoopbackOrigin('https://www.humanchat.fyi'), false);
+  const err = lib.torRequiredError();
+  assert.equal(err.title, 'Tor is required');
+  assert.match(err.body, /Tor/);
+});
+
+test('transport policy stays on Tor and refuses a missing local Tor', () => {
+  assert.throws(
+    () => rails.chooseTransport({ platform: 'darwin', torReady: false }),
+    (err) => err && err.code === 'TOR_REQUIRED'
+  );
+  const ok = rails.chooseTransport({ platform: 'darwin', torReady: true });
+  assert.equal(ok.transport, 'tor');
+  assert.equal(ok.fallback, false);
+  assert.equal(ok.socks, 'socks5h://127.0.0.1:9050');
+  const ios = rails.chooseTransport({ platform: 'ios', torReady: false });
+  assert.equal(ios.transport, 'proxy');
+  assert.equal(ios.fallback, false);
+});
+
+test('tor socks probe requires a real SOCKS5 greeting', async () => {
+  const server = net.createServer((socket) => {
+    socket.once('data', (buf) => {
+      if (buf[0] === 0x05 && buf[1] === 0x01) socket.write(Buffer.from([0x05, 0x00]));
+      else socket.destroy();
+    });
+    socket.on('error', () => {});
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  try {
+    assert.equal(await tor.probeSocks5('127.0.0.1', port, 800), true);
+  } finally {
+    server.close();
+  }
+  assert.equal(await tor.probeSocks5('127.0.0.1', port, 300), false);
+});
+
 test('no first-screen vocabulary from the banned list appears in app source', () => {
   const banned = /\b(chain|chains|coin|coins|wallet|wallets|mining|miner|miners|token|tokens)\b/i;
+  const bannedUi = /\b(ordinals?|inscriptions?)\b/i;
   const files = [
     'src/renderer/offline.html',
     'src/renderer/offline.css',
@@ -161,12 +207,22 @@ test('no first-screen vocabulary from the banned list appears in app source', ()
     'src/assets/chrome.css',
     'src/main/index.js',
     'src/main/lib.js',
+    'src/main/tor.js',
+    'src/main/rails.js',
   ];
   for (const rel of files) {
     const text = fs.readFileSync(path.join(ROOT, rel), 'utf8');
     const m = text.match(banned);
     assert.equal(m, null, rel + ' contains banned vocabulary: ' + (m && m[0]));
+    const m2 = text.match(bannedUi);
+    assert.equal(m2, null, rel + ' contains banned UI vocabulary: ' + (m2 && m2[0]));
   }
+});
+
+test('tor-required screen state is present in the local shell', () => {
+  const js = fs.readFileSync(path.join(ROOT, 'src/renderer/offline.js'), 'utf8');
+  assert.match(js, /tor-required/);
+  assert.match(js, /Tor is required/);
 });
 
 test('offline first screen is self-contained and honest', () => {

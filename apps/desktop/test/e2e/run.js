@@ -340,11 +340,113 @@ async function testOffline() {
   }
 }
 
+async function testTorRequired() {
+  console.log('— tor required: production origin refuses clearnet when Tor is unavailable');
+  const { app, page } = await launch({
+    HUMANCHAT_ORIGIN: 'https://humanchat.fyi',
+    HUMANCHAT_TOR_SOCKS_PORT: '1',
+    HUMANCHAT_TOR_BIN: '/nonexistent-tor',
+    HUMANCHAT_RETRY_MS: '60000',
+  });
+  try {
+    await page.waitForFunction(
+      () =>
+        location.protocol === 'file:' &&
+        document.querySelector('#offline') &&
+        document.querySelector('#offline').dataset.state === 'tor-required',
+      null,
+      { timeout: 15000 }
+    );
+    await page.waitForTimeout(300);
+    const state = await page.evaluate(() => ({
+      text: document.body.innerText,
+      title: document.querySelector('#state-title').textContent,
+      body: document.querySelector('#state-body').textContent,
+      retry: !document.querySelector('#retry-btn').disabled,
+    }));
+    check(state.title === 'Tor is required', 'Tor-required screen title');
+    check(/only connects through Tor\./.test(state.body), 'Tor-required screen explains Tor is mandatory');
+    check(state.retry, 'retry is available after starting Tor');
+    assertNoBanned(state.text, 'Tor-required screen visible text');
+    check(!/ordinal|inscription/i.test(state.text), 'Tor-required screen has no banned UI words');
+    await page.screenshot({ path: shot('10-desktop-tor-required.png') });
+  } finally {
+    await app.close().catch(() => {});
+  }
+}
+
+async function testMobile() {
+  console.log('— mobile width: 375px desktop chrome layout');
+  const server = await startServer(0);
+  const { app, page } = await launch({ HUMANCHAT_ORIGIN: server.url, HUMANCHAT_RETRY_MS: '500' });
+  try {
+    await page.waitForSelector('[data-testid="screen-landing"]:not([hidden])', { timeout: 20000 });
+    await page.waitForFunction(() => !!document.querySelector('#hc-root #hc-titlebar'), null, { timeout: 10000 });
+    await app.evaluate(({ BrowserWindow }) => {
+      const w = BrowserWindow.getAllWindows()[0];
+      w.setSize(375, 760);
+    });
+    await page.waitForTimeout(500);
+    const overflow = () =>
+      page.evaluate(() => {
+        const vw = window.innerWidth;
+        const bad = [];
+        for (const el of document.querySelectorAll('body *')) {
+          if (el.closest('.ambient') || el.closest('#hc-drawer') || el.closest('#hc-modal')) continue;
+          const cs = getComputedStyle(el);
+          if (cs.position === 'fixed') continue;
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) continue;
+          if (r.right > vw + 1 || r.left < -1) bad.push(el.tagName + '#' + el.id);
+        }
+        return { vw, scrollWidth: document.documentElement.scrollWidth, bad: bad.slice(0, 5) };
+      });
+    const width = await page.evaluate(() => window.innerWidth);
+    check(width === 375, 'window renders at 375px (' + width + ')');
+    const land = await overflow();
+    check(land.scrollWidth <= 375 && land.bad.length === 0, 'landing does not overflow horizontally');
+    const landText = await page.evaluate(() => document.body.innerText);
+    assertNoBanned(landText, 'mobile landing visible text');
+    await page.screenshot({ path: shot('11-desktop-mobile-landing.png') });
+
+    await page.click('#hc-menu-btn');
+    await page.waitForSelector('#hc-drawer.hc-open');
+    await page.waitForTimeout(420);
+    const drawer = await page.evaluate(() => {
+      const r = document.querySelector('#hc-drawer').getBoundingClientRect();
+      const b = document.querySelector('#hc-menu-btn').getBoundingClientRect();
+      return { left: r.left, right: r.right, width: r.width, btnRight: b.right, vw: window.innerWidth };
+    });
+    check(drawer.left >= 0 && drawer.right <= drawer.vw + 1 && drawer.width >= 320, 'drawer fits 375px viewport');
+    check(drawer.btnRight <= drawer.vw, 'menu button stays on screen');
+    await page.screenshot({ path: shot('12-desktop-mobile-menu.png') });
+
+    await page.click('[data-action="invite"]');
+    await page.waitForSelector('#hc-invite-input');
+    await page.waitForTimeout(280);
+    const modal = await page.evaluate(() => {
+      const r = document.querySelector('.hc-modal-card').getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, vw: window.innerWidth, vh: window.innerHeight };
+    });
+    check(modal.left >= 0 && modal.right <= modal.vw + 1 && modal.bottom <= modal.vh, 'invite modal fits 375px viewport');
+    await page.screenshot({ path: shot('13-desktop-mobile-invite.png') });
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(240);
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(340);
+  } finally {
+    await app.close().catch(() => {});
+    await server.close();
+  }
+}
+
 (async () => {
   console.log('humanchat desktop E2E' + (packagedExe ? ' [packaged: ' + packagedExe + ']' : ' [dev]'));
   try {
     await testOnline();
     await testOffline();
+    await testTorRequired();
+    await testMobile();
   } catch (err) {
     failures++;
     console.error('E2E crashed:', err && err.stack ? err.stack : err);

@@ -34,12 +34,28 @@ function normalizeOrigin(raw) {
   return u.origin;
 }
 
+function isLoopbackOrigin(origin) {
+  try {
+    return isLoopbackHostname(new URL(normalizeOrigin(origin)).hostname);
+  } catch {
+    return false;
+  }
+}
+
 function hostOf(origin) {
   try {
     return new URL(origin).host;
   } catch {
     return 'humanchat.fyi';
   }
+}
+
+function torRequiredError() {
+  return {
+    kind: 'tor',
+    title: 'Tor is required',
+    body: 'humanchat only connects through Tor. Start Tor on this Mac, then try again.',
+  };
 }
 
 function isSameOriginUrl(value, origin) {
@@ -228,6 +244,9 @@ function buildDiagnostics(state) {
     'server ' + (s.host || 'humanchat.fyi'),
     'status ' + (s.status || 'unknown') + ' (attempt ' + (s.attempt || 0) + ')',
   ];
+  if (s.transport === 'tor') lines.push('transport tor (' + (s.torSocks || '127.0.0.1:9050') + ')');
+  else if (s.transport === 'local') lines.push('transport local');
+  else if (s.transport === 'tor-required') lines.push('transport tor required');
   return lines.join('\n');
 }
 
@@ -244,7 +263,9 @@ module.exports = {
   clampInt,
   isLoopbackHostname,
   normalizeOrigin,
+  isLoopbackOrigin,
   hostOf,
+  torRequiredError,
   isSameOriginUrl,
   isExternalAllowed,
   parseInvite,

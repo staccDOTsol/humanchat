@@ -29,7 +29,7 @@
   function tick() {
     rafId = 0;
     if (!state || busy) return;
-    if (root.dataset.state !== 'offline') return;
+    if (root.dataset.state !== 'offline' && root.dataset.state !== 'tor-required') return;
     if (document.hidden) return;
     var remaining = retryEndsAt - Date.now();
     if (remaining < 0) remaining = 0;
@@ -79,6 +79,24 @@
       setNote('Checking the connection…');
       btn.disabled = true;
       btn.textContent = 'Try again';
+      return;
+    }
+
+    if (next.status === 'tor-required') {
+      everOffline = true;
+      var torErr = next.error || null;
+      errorTitle = (torErr && torErr.title) || 'Tor is required';
+      errorBody = (torErr && torErr.body) || 'humanchat only connects through Tor. Start Tor on this Mac, then try again.';
+      root.dataset.state = 'tor-required';
+      titleEl.textContent = errorTitle;
+      bodyEl.textContent = errorBody;
+      btn.disabled = false;
+      btn.textContent = 'Try again';
+      retryWindow = Math.max(500, Number(next.retryInMs) || 3000);
+      retryEndsAt = Date.now() + retryWindow;
+      lastNote = '';
+      tick();
+      startTick();
       return;
     }
 

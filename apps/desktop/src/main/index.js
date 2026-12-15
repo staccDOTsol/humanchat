@@ -12,15 +12,19 @@ const {
   session,
   screen,
   clipboard,
-  net,
   powerMonitor,
   nativeTheme,
 } = require('electron');
 const lib = require('./lib');
+const tor = require('./tor');
+const rails = require('./rails');
 
 const APP_NAME = 'humanchat';
 const ORIGIN = lib.normalizeOrigin(process.env.HUMANCHAT_ORIGIN);
 const HOST = lib.hostOf(ORIGIN);
+const IS_LOOPBACK = lib.isLoopbackOrigin(ORIGIN);
+const REQUIRES_TOR = !IS_LOOPBACK;
+const TOR_SOCKS = tor.socksAddress();
 const IS_MAC = process.platform === 'darwin';
 const TEAM_ID = '38DS45YWYM';
 const BUNDLE_ID = 'fyi.humanchat.desktop';
@@ -57,6 +61,16 @@ let pendingUrl = ORIGIN + '/';
 let currentRemoteUrl = null;
 let showingOfflineFile = false;
 let stateSaveTimer = null;
+let appSession = null;
+let torUsable = !REQUIRES_TOR;
+let railsStatus = null;
+let railsLoading = false;
+
+function transportLabel() {
+  if (!REQUIRES_TOR) return 'local';
+  if (mode === 'tor-required' || netStatus === 'tor-required') return 'tor-required';
+  return 'tor';
+}
 
 function snapshot() {
   return {
@@ -73,6 +87,10 @@ function snapshot() {
     arch: process.arch,
     packaged: app.isPackaged,
     remote: mode === 'remote' && currentRemoteUrl ? currentRemoteUrl : null,
+    transport: transportLabel(),
+    torSocks: REQUIRES_TOR ? TOR_SOCKS : null,
+    torRequired: REQUIRES_TOR && (mode === 'tor-required' || netStatus === 'tor-required'),
+    rails: railsStatus,
   };
 }
 
@@ -115,11 +133,90 @@ function showOfflineShell() {
   win.loadFile(OFFLINE_HTML).catch(() => {});
 }
 
+function sessionProxyResolution(url) {
+  if (!appSession) return Promise.resolve('');
+  return appSession.resolveProxy(url).catch(() => '');
+}
+
+function hasDirectFallback(resolved) {
+  return /(?:^|[;\s])DIRECT(?:$|[;\s])/i.test(String(resolved || ''));
+}
+
+async function forceTorProxy() {
+  if (!appSession) appSession = session.fromPartition('persist:humanchat');
+  const ses = appSession;
+  const proxyRules = tor.socksUrl();
+  try {
+    await ses.setProxy({
+      mode: 'fixed_servers',
+      proxyRules,
+      proxyBypassRules: '<-loopback>',
+    });
+  } catch (_) {
+    return { ok: false, error: 'proxy-not-applied' };
+  }
+  const resolved = await sessionProxyResolution(ORIGIN + '/');
+  const wanted = 'SOCKS5 ' + TOR_SOCKS;
+  const text = String(resolved || '');
+  if (text.indexOf(wanted) < 0 || hasDirectFallback(text)) {
+    return { ok: false, error: 'proxy-not-applied' };
+  }
+  return { ok: true };
+}
+
+async function prepareTransport() {
+  if (!REQUIRES_TOR) {
+    torUsable = true;
+    if (appSession) {
+      try {
+        await appSession.setProxy({ mode: 'direct' });
+      } catch (_) {}
+    }
+    return { ok: true, kind: 'local' };
+  }
+  // Lock the browser session to Tor before any Tor or network check runs.
+  const proxy = await forceTorProxy();
+  if (!proxy.ok) {
+    torUsable = false;
+    return { ok: false, kind: 'tor-required', error: proxy.error };
+  }
+  const torRes = await tor.ensureTor({ userDataDir: app.getPath('userData') });
+  if (!torRes.ok) {
+    torUsable = false;
+    return { ok: false, kind: 'tor-required', error: torRes.error };
+  }
+  // Re-check the resolved proxy right before dialing.
+  const resolved = await sessionProxyResolution(ORIGIN + '/');
+  const wanted = 'SOCKS5 ' + TOR_SOCKS;
+  if (String(resolved || '').indexOf(wanted) < 0 || hasDirectFallback(resolved)) {
+    torUsable = false;
+    return { ok: false, kind: 'tor-required', error: 'proxy-not-applied' };
+  }
+  torUsable = true;
+  return { ok: true, kind: 'tor' };
+}
+
+async function refreshRailsStatus() {
+  if (railsLoading) return railsStatus;
+  railsLoading = true;
+  try {
+    const res = await rails.status(app.getPath('userData'));
+    railsStatus = res && res.ok ? res.data : null;
+  } catch (_) {
+    railsStatus = null;
+  } finally {
+    railsLoading = false;
+  }
+  broadcast();
+  return railsStatus;
+}
+
 async function probe() {
+  if (!appSession) return { ok: false, error: { code: 'ERR_FAILED' } };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
   try {
-    const res = await net.fetch(ORIGIN + '/?hc_probe=' + Date.now(), {
+    const res = await appSession.fetch(ORIGIN + '/?hc_probe=' + Date.now(), {
       method: 'GET',
       cache: 'no-store',
       redirect: 'follow',
@@ -139,6 +236,10 @@ async function probe() {
 }
 
 function loadRemote(url) {
+  if (REQUIRES_TOR && !torUsable) {
+    refuseTorRequired();
+    return;
+  }
   const safe = lib.isSameOriginUrl(url, ORIGIN) ? url : ORIGIN + '/';
   pendingUrl = safe;
   if (!win || win.isDestroyed()) return;
@@ -151,6 +252,19 @@ function loadRemote(url) {
   win.loadURL(safe).catch(() => {
     // did-fail-load handles the transition to the offline shell.
   });
+}
+
+function refuseTorRequired() {
+  if (!win || win.isDestroyed()) return;
+  torUsable = false;
+  currentRemoteUrl = null;
+  mode = 'tor-required';
+  netStatus = 'tor-required';
+  attempt += 1;
+  lastError = lib.torRequiredError();
+  showOfflineShell();
+  scheduleRetry();
+  broadcast();
 }
 
 function failToOffline(err, failedUrl) {
@@ -182,11 +296,21 @@ function checkNow() {
   checking = (async () => {
     netStatus = attempt > 0 ? 'retrying' : 'connecting';
     broadcast();
+    const transport = await prepareTransport();
+    if (!transport.ok) {
+      checking = null;
+      if (mode === 'remote' || mode === 'loading') return snapshot();
+      refuseTorRequired();
+      return snapshot();
+    }
     const result = await probe();
     checking = null;
     if (result.ok) {
       attempt = 0;
       lastError = null;
+      if (!railsStatus && !railsLoading) {
+        refreshRailsStatus().catch(() => {});
+      }
       loadRemote(pendingUrl);
       return snapshot();
     }
@@ -250,7 +374,7 @@ function loadWindowState() {
   try {
     const raw = JSON.parse(fs.readFileSync(windowStatePath(), 'utf8'));
     if (!raw || typeof raw !== 'object') return null;
-    const width = lib.clampInt(raw.width, 1120, 390, 6000);
+    const width = lib.clampInt(raw.width, 1120, 360, 6000);
     const height = lib.clampInt(raw.height, 780, 620, 4000);
     const maximized = !!raw.maximized;
     if (typeof raw.x === 'number' && typeof raw.y === 'number') {
@@ -298,7 +422,7 @@ function createWindow() {
   const options = {
     width: saved ? saved.width : 1120,
     height: saved ? saved.height : 780,
-    minWidth: 390,
+    minWidth: 360,
     minHeight: 620,
     show: false,
     backgroundColor: '#070b10',
@@ -426,6 +550,7 @@ function start() {
   lastError = null;
   currentRemoteUrl = null;
   showingOfflineFile = false;
+  torUsable = !REQUIRES_TOR;
   pendingUrl = ORIGIN + '/';
   if (!win || win.isDestroyed()) createWindow();
   showOfflineShell();
@@ -517,6 +642,7 @@ function buildMenu() {
 function setupSession() {
   try {
     const ses = session.fromPartition('persist:humanchat');
+    appSession = ses;
     ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
     ses.setPermissionCheckHandler(() => false);
   } catch (_) {}
@@ -618,13 +744,27 @@ function registerIpc() {
     }
   });
 
+  ipcMain.handle('hc:rails-status', async (event) => {
+    if (!trusted(event)) return null;
+    return railsStatus || (await refreshRailsStatus());
+  });
+
+  ipcMain.handle('hc:rails-onion', async (event, action) => {
+    if (!trusted(event)) return { ok: false };
+    const act = action === 'ensure' || action === 'rotate' ? action : 'status';
+    const res = await rails.onion(act, { userDataDir: app.getPath('userData') });
+    if (!res || !res.ok) return { ok: false };
+    return { ok: true, data: res.data };
+  });
+
   ipcMain.handle('hc:advanced', async (event, kind) => {
     if (!trusted(event)) return { ok: false, message: 'Unavailable right now.' };
     const pathname =
       kind === 'forks' ? '/forks.json' : kind === 'keys' ? '/.well-known/humanchat-keys.json' : null;
     if (!pathname) return { ok: false, message: 'Unavailable right now.' };
+    if (!appSession) return { ok: false, message: 'Unavailable while offline.' };
     try {
-      const res = await net.fetch(ORIGIN + pathname, {
+      const res = await appSession.fetch(ORIGIN + pathname, {
         cache: 'no-store',
         signal: AbortSignal.timeout(6000),
       });
@@ -681,6 +821,11 @@ if (!app.requestSingleInstanceLock()) {
       chromeCss = fs.readFileSync(CHROME_CSS_PATH, 'utf8');
     } catch (_) {
       chromeCss = '';
+    }
+    if (app.isPackaged) {
+      try {
+        rails.setRailsRoot(path.join(process.resourcesPath, 'rails'));
+      } catch (_) {}
     }
     configurePasskeys();
     setupSession();

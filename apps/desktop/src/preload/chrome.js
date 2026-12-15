@@ -439,10 +439,14 @@ function updateChrome() {
   if (s.status === 'online') state = 'online';
   else if (s.status === 'offline') state = 'offline';
   else if (s.status === 'retrying') state = 'retrying';
+  else if (s.status === 'tor-required') state = 'tor-required';
   refs.connCard.dataset.state = state;
   if (state === 'online') {
     setText(refs.connTitle, 'Connected');
-    setText(refs.connSub, s.host);
+    setText(refs.connSub, s.transport === 'tor' ? s.host + ' · Tor' : s.host);
+  } else if (state === 'tor-required') {
+    setText(refs.connTitle, 'Tor is required');
+    setText(refs.connSub, 'Start Tor, then try again');
   } else if (state === 'connecting') {
     setText(refs.connTitle, 'Connecting…');
     setText(refs.connSub, s.host);
@@ -586,12 +590,15 @@ function openAboutModal() {
         '<p id="hc-about-msg" class="hc-modal-msg" role="status" aria-live="polite"></p>';
     });
     const grid = card.querySelector('#hc-about-grid');
+    let connection = 'Not connected';
+    if (s.status === 'online') connection = s.transport === 'tor' ? 'Connected via Tor' : 'Connected';
+    else if (s.status === 'tor-required') connection = 'Tor required';
     const rows = [
       ['Version', s.version ? 'v' + s.version : '—'],
       ['Device', [s.platformLabel, s.arch].filter(Boolean).join(' · ') || '—'],
       ['Server', s.host || 'humanchat.fyi'],
       ['Engine', s.electron ? 'Electron ' + s.electron : '—'],
-      ['Connection', s.status === 'online' ? 'Connected' : 'Not connected'],
+      ['Connection', connection],
     ];
     for (const [label, value] of rows) {
       const dt = document.createElement('dt');
