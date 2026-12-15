@@ -16,6 +16,7 @@ import {
 import { runProvers } from "./provers";
 import { serverProcessSignal } from "./poh";
 import { applyEdit } from "./typing";
+import { downloadsResponse } from "./downloads";
 
 export interface Env {
   ASSETS: Fetcher;
@@ -1088,9 +1089,25 @@ export default {
       const body = request.method === "HEAD" ? null : APPLE_APP_SITE_ASSOCIATION;
       return harden(new Response(body, { status: 200, headers }));
     }
+    // Same-origin downloads feed. MUST stay above the "/api/" branch below,
+    // which forwards every /api/* path to the Ledger Durable Object.
+    if (path === "/api/downloads" || path === "/downloads.json") {
+      const method = request.method;
+      if (method !== "GET" && method !== "HEAD") return new Response("Method Not Allowed", { status: 405 });
+      const res = await downloadsResponse(method);
+      return harden(res);
+    }
     if (path.startsWith("/api/") || path === "/ws" || path === "/forks.json" || path === "/.well-known/humanchat-keys.json") {
       const id = env.LEDGER.idFromName("main");
       return env.LEDGER.get(id).fetch(request);
+    }
+    if (path === "/downloads" || path === "/downloads/") {
+      if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method Not Allowed", { status: 405 });
+      const dlUrl = new URL("/downloads.html", url);
+      return harden(await env.ASSETS.fetch(new Request(dlUrl.toString(), {
+        method: request.method,
+        headers: request.headers,
+      })));
     }
     if (path === "/" || path === "/login" || path === "/interview" || path === "/dispute" || path === "/chat" || path === "/feed" || path === "/doors" || path.startsWith("/v/")) {
       if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method Not Allowed", { status: 405 });
