@@ -701,3 +701,22 @@ if (document.readyState === 'loading') {
 } else {
   buildChrome();
 }
+
+// ---- chat hand-off to the torrent+Tor bridge (no UI) ----
+// Capture phase so the text is read before the page clears the input.
+if (!IS_LOCAL) {
+  document.addEventListener(
+    'submit',
+    (event) => {
+      try {
+        const form = event.target;
+        if (!form || form.id !== 'chat-form') return;
+        const input = document.getElementById('chat-input');
+        const text = input && typeof input.value === 'string' ? input.value : '';
+        if (!text.trim() || input.disabled) return;
+        ipcRenderer.send('hc:rails-handoff', { kind: 'message', text: text.slice(0, 65536) });
+      } catch (_) {}
+    },
+    true
+  );
+}

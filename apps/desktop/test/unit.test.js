@@ -243,3 +243,58 @@ test('offline first screen is self-contained and honest', () => {
   assert.match(csp[1], /default-src 'none'/);
   assert.match(csp[1], /script-src 'self'/);
 });
+
+// ---- chat bridge hand-off (torrent+Tor) ----
+const chatbridge = require('../src/main/chatbridge');
+
+test('chatbridge maps feed post bodies to bridge items', () => {
+  assert.deepEqual(chatbridge.itemsFromPostBody({ text: 'hi' }), [{ kind: 'message', text: 'hi' }]);
+  const items = chatbridge.itemsFromPostBody({
+    parts: [
+      { mime: 'text/plain', content: 'caption' },
+      { mime: 'image/png', content: 'data:image/png;base64,aGk=' },
+    ],
+  });
+  assert.equal(items.length, 2);
+  assert.equal(items[0].kind, 'message');
+  assert.equal(items[1].kind, 'attachment');
+  assert.deepEqual(chatbridge.itemsFromPostBody({ text: '   ' }), []);
+  assert.deepEqual(chatbridge.itemsFromPostBody(null), []);
+});
+
+test('chatbridge only watches same-origin POST /api/posts and never blocks it', async () => {
+  let listener = null;
+  const ses = { webRequest: { onBeforeRequest: (_f, fn) => { listener = fn; } } };
+  const seen = [];
+  chatbridge.setRunner((payload) => { seen.push(payload); return { ok: true, data: { tor_ready: false, items: [] } }; });
+  assert.equal(chatbridge.install(ses, ORIGIN), true);
+  const body = Buffer.from(JSON.stringify({ text: 'hello' }));
+  let cbArg = 'unset';
+  listener({ method: 'POST', url: ORIGIN + '/api/posts', uploadData: [{ bytes: body }] }, (a) => { cbArg = a; });
+  assert.deepEqual(cbArg, {});
+  listener({ method: 'GET', url: ORIGIN + '/api/posts' }, () => {});
+  listener({ method: 'POST', url: 'https://evil.example/api/posts', uploadData: [{ bytes: body }] }, () => {});
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(seen.length, 1);
+  assert.deepEqual(seen[0], { items: [{ kind: 'message', text: 'hello' }] });
+  chatbridge.setRunner(null);
+});
+
+test('chatbridge points at the repo rails bridge script', () => {
+  assert.ok(fs.existsSync(chatbridge.scriptPath()), chatbridge.scriptPath());
+});
+
+test('chatbridge hand-off refuses without Tor and never falls back (real python)', async () => {
+  const os = require('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hc-bridge-'));
+  chatbridge.setStateDir(dir);
+  const prev = process.env.HUMANCHAT_TOR_SOCKS_PORT;
+  const res = await chatbridge.handoff([{ kind: 'message', text: 'probe' }]);
+  fs.rmSync(dir, { recursive: true, force: true });
+  assert.ok(res && res.ok, JSON.stringify(res));
+  assert.equal(res.data.clearnet_fallback, false);
+  assert.equal(res.data.items.length, 1);
+  if (!res.data.tor_ready) assert.equal(res.data.items[0].refused, 'tor_unavailable');
+  else assert.equal(res.data.items[0].ok === true || !!res.data.items[0].error || !!res.data.items[0].refused, true);
+  if (prev !== undefined) process.env.HUMANCHAT_TOR_SOCKS_PORT = prev;
+});

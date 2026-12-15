@@ -18,6 +18,7 @@ const {
 const lib = require('./lib');
 const tor = require('./tor');
 const rails = require('./rails');
+const chatbridge = require('./chatbridge');
 
 const APP_NAME = 'humanchat';
 const ORIGIN = lib.normalizeOrigin(process.env.HUMANCHAT_ORIGIN);
@@ -645,6 +646,9 @@ function setupSession() {
     appSession = ses;
     ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
     ses.setPermissionCheckHandler(() => false);
+    // Sent feed posts and attachments are also handed to the torrent+Tor bridge.
+    chatbridge.setStateDir(path.join(app.getPath('userData'), 'rails', 'chat'));
+    chatbridge.install(ses, ORIGIN);
   } catch (_) {}
 }
 
@@ -691,6 +695,19 @@ function handleDeepLink(value, initial) {
 // ---- ipc ----
 
 function registerIpc() {
+  // Chat messages sent over the website socket are handed to the torrent+Tor
+  // bridge too. Silent: refusals never change what the human sees.
+  ipcMain.on('hc:rails-handoff', (event, item) => {
+    if (!trusted(event)) return;
+    try {
+      const frameUrl = event.senderFrame ? event.senderFrame.url : '';
+      if (!lib.isSameOriginUrl(frameUrl, ORIGIN)) return;
+    } catch (_) {
+      return;
+    }
+    if (!item || item.kind !== 'message' || typeof item.text !== 'string') return;
+    chatbridge.handoff([{ kind: 'message', text: item.text }]);
+  });
   ipcMain.on('hc:chrome-css', (event) => {
     event.returnValue = trusted(event) ? chromeCss : '';
   });
@@ -825,6 +842,9 @@ if (!app.requestSingleInstanceLock()) {
     if (app.isPackaged) {
       try {
         rails.setRailsRoot(path.join(process.resourcesPath, 'rails'));
+      } catch (_) {}
+      try {
+        chatbridge.setBridgeRoot(path.join(process.resourcesPath, 'humanchat-rails'));
       } catch (_) {}
     }
     configurePasskeys();

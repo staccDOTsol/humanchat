@@ -18,6 +18,11 @@ extraResources:
     to: rails
     filter:
       - "**/*"
+  - from: ../../rails
+    to: humanchat-rails
+    filter:
+      - "*.py"
+      - "!test_*.py"
 asar: true
 npmRebuild: false
 electronLanguages:
