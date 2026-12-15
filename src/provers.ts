@@ -31,11 +31,13 @@ export function hasLeadingZeroBits(digest: Uint8Array, bits: number): boolean {
   return true;
 }
 
-export async function solvePow(challenge: string, bits: number, deadline = Infinity): Promise<string> {
+export async function solvePow(
+  challenge: string, bits: number, deadline = Infinity, clock: () => number = Date.now,
+): Promise<string> {
   if (typeof challenge !== "string" || challenge.length < 1 || challenge.length > 512) throw new Error("bad_challenge");
   if (!Number.isInteger(bits) || bits < 0 || bits > 64) throw new Error("bad_bits");
   for (let nonce = 0; nonce <= 5_000_000; nonce++) {
-    if ((nonce & 255) === 0 && Date.now() > deadline) throw new Error("pow_timeout");
+    if ((nonce & 255) === 0 && clock() > deadline) throw new Error("pow_timeout");
     const digest = await sha256(challenge + ":" + nonce);
     if (hasLeadingZeroBits(digest, bits)) return challenge + ":" + nonce;
   }
@@ -84,16 +86,31 @@ export interface ProverOpts {
   now?: () => number;
 }
 
-async function fetchTimed(doFetch: typeof fetch, url: string, init: RequestInit, ms: number): Promise<Response> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), Math.max(1, ms));
-  try {
-    return await doFetch(url, { ...init, signal: ctrl.signal });
-  } finally {
-    clearTimeout(timer);
+class ProverFailure extends Error {
+  reason: string;
+  constructor(reason: string) {
+    super(reason);
+    this.reason = reason;
   }
 }
 
+async function timed<T>(fn: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {
+  const ctrl = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new ProverFailure("timeout"));
+      ctrl.abort();
+    }, Math.max(1, ms));
+  });
+  try {
+    return await Promise.race([fn(ctrl.signal), timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+const FALLBACK_MODEL = "qwencoin";
 
 async function pickProverModel(
   doFetch: typeof fetch,
@@ -102,12 +119,18 @@ async function pickProverModel(
   skip?: string,
 ): Promise<string | null> {
   try {
-    const res = await fetchTimed(doFetch, base + "/v1/models", {
-      method: "GET",
-      headers: { accept: "application/json" },
-    }, remaining());
-    if (!res.ok) return null;
-    const data = (await res.json()) as { data?: Array<{ id?: unknown; recommended?: unknown; live_workers?: unknown }> };
+    const ms = remaining();
+    if (ms <= 0) return null;
+    const data = await timed(async (signal) => {
+      const res = await doFetch(base + "/v1/models", {
+        method: "GET",
+        headers: { accept: "application/json" },
+        signal,
+      });
+      if (!res.ok) return null;
+      return (await res.json()) as { data?: Array<{ id?: unknown; recommended?: unknown; live_workers?: unknown }> };
+    }, ms);
+    if (!data) return null;
     const rows = Array.isArray(data.data) ? data.data : [];
     const ids = rows
       .filter((row) => typeof row.id === "string" && row.id && row.id !== skip)
@@ -128,21 +151,24 @@ export async function callProver(
   const doFetch = opts.fetchImpl ?? fetch;
   const now = opts.now ?? Date.now;
   const timeoutMs = opts.timeoutMs ?? 45000;
-  const deadline = Date.now() + timeoutMs;
-  const remaining = () => deadline - Date.now();
+  const deadline = now() + timeoutMs;
+  const remaining = () => deadline - now();
   const base = baseUrl.replace(/\/+$/, "");
   const fail = (reason: string): ProverResult => ({ ok: false, score: 0, why: "", pass: false, busy: true, reason });
   try {
     if (!base) return fail("offline");
     if (remaining() <= 0) return fail("timeout");
-    const powRes = await fetchTimed(doFetch, base + "/v1/pow-challenge", {
-      method: "GET",
-      headers: { accept: "application/json" },
+    const pow = await timed(async (signal) => {
+      const res = await doFetch(base + "/v1/pow-challenge", {
+        method: "GET",
+        headers: { accept: "application/json" },
+        signal,
+      });
+      if (!res.ok) throw new ProverFailure("pow_http");
+      return (await res.json()) as { challenge?: unknown; bits?: unknown };
     }, remaining());
-    if (!powRes.ok) return fail("pow_http");
-    const pow = (await powRes.json()) as { challenge?: unknown; bits?: unknown };
-    if (typeof pow.challenge !== "string" || typeof pow.bits !== "number") return fail("pow_shape");
-    const work = await solvePow(pow.challenge, pow.bits, deadline);
+    if (typeof pow?.challenge !== "string" || typeof pow?.bits !== "number") return fail("pow_shape");
+    const work = await solvePow(pow.challenge, pow.bits, deadline, now);
     if (remaining() <= 0) return fail("timeout");
     const payload = JSON.stringify({
       questions: input.questions,
@@ -151,42 +177,53 @@ export async function callProver(
       process: input.process ?? null,
     });
     const role = PROVER_ROLES[roleIndex] ?? PROVER_ROLES[0];
-    const model = await pickProverModel(doFetch, base, remaining);
-    if (!model) return fail("no_model");
-    const post = (chosen: string) => fetchTimed(doFetch, base + "/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        accept: "application/json",
-        "X-Qwencoin-Work": work,
-      },
-      body: JSON.stringify({
-        model: chosen,
-        temperature: 0.1,
-        max_tokens: 120,
-        messages: [
-          { role: "system", content: role + " " + PROVER_FORMAT },
-          { role: "user", content: payload },
-        ],
-      }),
+    const discovered = await pickProverModel(doFetch, base, remaining);
+    if (remaining() <= 0) return fail("timeout");
+    let model = discovered ?? FALLBACK_MODEL;
+    const post = (chosen: string) => timed(async (signal) => {
+      const res = await doFetch(base + "/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+          "X-Qwencoin-Work": work,
+        },
+        body: JSON.stringify({
+          model: chosen,
+          temperature: 0.1,
+          max_tokens: 120,
+          messages: [
+            { role: "system", content: role + " " + PROVER_FORMAT },
+            { role: "user", content: payload },
+          ],
+        }),
+        signal,
+      });
+      if (!res.ok) return { status: res.status, data: null as any };
+      return { status: res.status, data: (await res.json()) as any };
     }, remaining());
     let res = await post(model);
     if (res.status === 404) {
       const fallback = await pickProverModel(doFetch, base, remaining, model);
-      if (fallback && fallback !== model) res = await post(fallback);
+      if (fallback && fallback !== model) {
+        model = fallback;
+        res = await post(model);
+      }
     }
     for (let attempt = 0; (res.status === 429 || res.status === 503) && attempt < 4 && remaining() > 2000; attempt++) {
       await new Promise((resolve) => setTimeout(resolve, 1000));
       res = await post(model);
     }
-    if (!res.ok) return fail("prover_http");
-    const data = (await res.json()) as any;
+    if (remaining() <= 0) return fail("timeout");
+    if (res.status < 200 || res.status >= 300) return fail("prover_http");
+    const data = res.data;
     const content = data?.choices?.[0]?.message?.content ?? data?.content ?? data?.message?.content ?? data;
     const verdict = parseVerdict(textOfContent(content));
     if (!verdict) return fail("unparseable");
     if (remaining() < 0) return fail("timeout");
     return { ok: true, score: verdict.score, why: verdict.why, pass: verdict.score >= 60, busy: false };
-  } catch {
+  } catch (e) {
+    if (e instanceof ProverFailure) return fail(e.reason);
     return fail(remaining() <= 0 ? "timeout" : "offline");
   }
 }

@@ -12,7 +12,11 @@ export function cfDb(sql: SqlStorage, transactionSync: <T>(fn: () => T) => T): S
       return sql.exec(query, ...args).toArray() as unknown as T[];
     },
     run(query: string, ...args: any[]): number {
-      return sql.exec(query, ...args).rowsWritten;
+      sql.exec(query, ...args);
+      // rowsWritten also counts index writes (e.g. an INSERT OR IGNORE into a
+      // primary-key table reports 2), so use SQLite's true changed-row count.
+      const row = sql.exec("SELECT changes() AS c").toArray()[0] as { c?: number } | undefined;
+      return Number(row?.c ?? 0);
     },
     execScript(text: string): void {
       sql.exec(text);

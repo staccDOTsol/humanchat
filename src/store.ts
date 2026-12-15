@@ -64,6 +64,22 @@ export interface InterviewProgress {
   draft: string;
   edits: EditEvent[];
   answers: { text: string; startedAt: number; finishedAt: number; edits: EditEvent[] }[];
+  questionNonce?: string;
+  lastSeq?: number;
+  scoringClaim?: string;
+}
+
+function freshProgress(): InterviewProgress {
+  return {
+    stage: "asking",
+    qIndex: 0,
+    questionStartedAt: 0,
+    draft: "",
+    edits: [],
+    answers: [],
+    questionNonce: randomId(),
+    lastSeq: 0,
+  };
 }
 
 export interface Credential {
@@ -675,6 +691,40 @@ export class Store {
     this.db.run("UPDATE interviews SET progress = ? WHERE id = ?", JSON.stringify(p), id);
   }
 
+  /**
+   * Atomically transition an interview whose three answers are stored from
+   * "asking" into "scoring" and issue a single scoring claim id. Returns null
+   * if another message/connection already claimed (or the interview is not
+   * active), so exactly one prover run can ever start per interview.
+   */
+  claimScoring(
+    interviewId: string,
+    proposed: InterviewProgress,
+  ): { ok: true; progress: InterviewProgress; claim: string } | { ok: false; error: string } {
+    return this.db.tx(() => {
+      const iv = this.getInterview(interviewId);
+      if (!iv || iv.status !== "active") return { ok: false as const, error: "inactive" };
+      let current: InterviewProgress;
+      try {
+        current = this.interviewProgress(iv);
+      } catch {
+        return { ok: false as const, error: "progress" };
+      }
+      if (current.stage !== "asking" || current.qIndex !== 2) {
+        return { ok: false as const, error: "not_asking" };
+      }
+      if (!Array.isArray(proposed.answers)) {
+        return { ok: false as const, error: "answers" };
+      }
+      const claim = randomId();
+      const captured: InterviewProgress = JSON.parse(JSON.stringify(proposed));
+      captured.stage = "scoring";
+      captured.scoringClaim = claim;
+      this.saveProgress(interviewId, captured);
+      return { ok: true as const, progress: captured, claim };
+    });
+  }
+
   failInterview(interview: Interview, reason: string, now: number): void {
     this.db.run("UPDATE interviews SET status = 'rejected', result = ? WHERE id = ?", reason, interview.id);
     if (interview.code_hash.startsWith("dispute:")) {
@@ -700,7 +750,7 @@ export class Store {
     const allowed = this.canStartInterview(codeHash, ipKey, now);
     if (!allowed.ok) return allowed;
     const id = randomId();
-    const progress: InterviewProgress = { stage: "asking", qIndex: 0, questionStartedAt: 0, draft: "", edits: [], answers: [] };
+    const progress = freshProgress();
     this.db.run(
       "INSERT INTO interviews(id, human_id, code_hash, ip_key, ip_prefix, questions, seed, created_at, status, progress) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)",
       id, humanId, codeHash, ipKey, ipPrefix, JSON.stringify(makeQuestions(seed)), seed, now, JSON.stringify(progress),
@@ -749,7 +799,7 @@ export class Store {
         this.db.run("UPDATE humans SET granted = 1 WHERE id = ?", p.humanId);
       }
       const ivId = randomId();
-      const progress: InterviewProgress = { stage: "asking", qIndex: 0, questionStartedAt: 0, draft: "", edits: [], answers: [] };
+      const progress = freshProgress();
       this.db.run(
         "INSERT INTO interviews(id, human_id, code_hash, ip_key, ip_prefix, questions, seed, created_at, status, progress) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)",
         ivId, p.humanId, p.codeHash, p.ipKey, p.ipPrefix, JSON.stringify(makeQuestions(p.seed)), p.seed, now, JSON.stringify(progress),
@@ -1277,9 +1327,12 @@ export class Store {
 
   // ---- tickets / ledger ----
   burnJti(jti: string, expiresAt: number, now: number): boolean {
-    this.db.run("DELETE FROM jtis WHERE expires_at < ?", now - HOUR_MS);
-    const n = this.db.run("INSERT OR IGNORE INTO jtis(jti, expires_at) VALUES (?, ?)", jti, expiresAt);
-    return n === 1;
+    return this.db.tx(() => {
+      this.db.run("DELETE FROM jtis WHERE expires_at < ?", now - HOUR_MS);
+      if (this.db.all("SELECT jti FROM jtis WHERE jti = ?", jti)[0]) return false;
+      this.db.run("INSERT INTO jtis(jti, expires_at) VALUES (?, ?)", jti, expiresAt);
+      return true;
+    });
   }
 
   ledgerRows(humanId: string): { delta: number; kind: string; ref: string | null; created_at: number }[] {

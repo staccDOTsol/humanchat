@@ -119,7 +119,10 @@ export function looksScripted(events: EditEvent[]): boolean {
   const sorted = [...gaps].sort((a, b) => a - b);
   const median = sorted[Math.floor(sorted.length / 2)];
   if (median < 15) return false;
-  return gaps.every((g) => Math.abs(g - median) <= Math.max(3, median * 0.12));
+  // Require essentially exact constant-cadence machine timing; ordinary
+  // steady typing jitters by a millisecond or more and must not open an
+  // automatic dispute.
+  return gaps.every((g) => Math.abs(g - median) <= 0.5);
 }
 
 const QUESTIONS = [

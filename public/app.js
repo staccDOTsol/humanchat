@@ -14,6 +14,8 @@
   var interviewDeadlineLocal = 0;
   var interviewTimerId = null;
   var interviewQuestionIndex = 0;
+  var interviewQuestionNonce = "";
+  var interviewSeq = 0;
   var interviewFinished = false;
   var interviewReconnects = 0;
   var interviewRetryBusy = false;
@@ -345,6 +347,8 @@
         interviewReconnects = 0;
         var keepAnswer = interviewQuestionIndex === data.index ? el("interview-answer").value : "";
         interviewQuestionIndex = data.index;
+        interviewQuestionNonce = data.nonce || "";
+        interviewSeq = Number.isInteger(data.seq) ? data.seq : 0;
         var step = el("interview-step") || document.querySelector('[data-testid="interview-step"]');
         if (step) step.textContent = String(data.index + 1) + " / 3";
         updateInterviewProgress(data.index);
@@ -394,7 +398,7 @@
         else if (data.code === "fresh_required") setMsg("interview-status", msgFor("fresh_required"), true);
         else if (data.code === "typing") setMsg("interview-status", msgFor("typing"), true);
         else if (data.code === "length") setMsg("interview-status", "That answer is too long.", true);
-        else if (data.code === "edit") setMsg("interview-status", "One moment, try typing again.", true);
+        else if (data.code === "edit" || data.code === "replay") setMsg("interview-status", "One moment, try typing again.", true);
       }
     };
     ws.onclose = function () {
@@ -433,6 +437,8 @@
     el("interview-answer").value = "";
     interviewPrev = "";
     interviewQuestionIndex = -1;
+    interviewQuestionNonce = "";
+    interviewSeq = 0;
     el("interview-answer").disabled = true;
     el("interview-send").disabled = true;
     el("interview-retry").hidden = true;
@@ -453,7 +459,16 @@
 
   function sendInterviewEdit(at, del, ins) {
     if (!interviewWs || interviewWs.readyState !== 1) return;
-    interviewWs.send(JSON.stringify({ type: "edit", at: at, del: del, ins: ins }));
+    interviewSeq += 1;
+    interviewWs.send(JSON.stringify({
+      type: "edit",
+      index: interviewQuestionIndex,
+      nonce: interviewQuestionNonce,
+      seq: interviewSeq,
+      at: at,
+      del: del,
+      ins: ins,
+    }));
   }
 
   function diffOf(oldText, newText) {
@@ -1497,7 +1512,14 @@
       el("interview-answer").disabled = true;
       stopInterviewTimer();
       setMsg("interview-status", "Sending...");
-      interviewWs.send(JSON.stringify({ type: "final", text: text }));
+      interviewSeq += 1;
+      interviewWs.send(JSON.stringify({
+        type: "final",
+        index: interviewQuestionIndex,
+        nonce: interviewQuestionNonce,
+        seq: interviewSeq,
+        text: text,
+      }));
     });
     el("interview-retry").addEventListener("click", function () {
       if (interviewRetryBusy) return;

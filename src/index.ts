@@ -1,6 +1,6 @@
 import { cfDb } from "./db";
 import { normalizeFeedPreset } from "./feed";
-import { Store, StoreError, type Human } from "./store";
+import { Store, StoreError, type Human, type InterviewProgress } from "./store";
 import {
   makePseudonym, ipPrefix, randomB64u, randomId, rebuild, typingFloor, looksScripted,
   validName, type EditEvent,
@@ -700,12 +700,31 @@ export class Ledger implements DurableObject {
       });
     } else {
       const iv = store.getInterview(interviewId!)!;
-      const progress = store.interviewProgress(iv);
-      if (progress.stage === "asking") {
+      let progress: InterviewProgress | null = null;
+      try {
+        progress = store.interviewProgress(iv);
+      } catch {
+        progress = null;
+      }
+      if (!progress) {
+        safeSend(server, { type: "done", admitted: false, reason: "closed", busy: false });
+        closeWs(server, 4001, "closed");
+      } else if (progress.stage === "asking") {
+        let changed = false;
         if (progress.questionStartedAt === 0) {
           progress.questionStartedAt = now;
-          store.saveProgress(iv.id, progress);
+          changed = true;
         }
+        if (typeof progress.questionNonce !== "string" || !progress.questionNonce) {
+          progress.questionNonce = randomId();
+          progress.lastSeq = 0;
+          changed = true;
+        }
+        if (!Number.isInteger(progress.lastSeq) || (progress.lastSeq ?? 0) < 0) {
+          progress.lastSeq = 0;
+          changed = true;
+        }
+        if (changed) store.saveProgress(iv.id, progress);
         const questions = JSON.parse(iv.questions) as string[];
         safeSend(server, {
           type: "question",
@@ -714,13 +733,16 @@ export class Ledger implements DurableObject {
           question: questions[progress.qIndex],
           startedAt: progress.questionStartedAt,
           deadlineAt: progress.questionStartedAt + 45000,
+          nonce: progress.questionNonce,
+          seq: progress.lastSeq ?? 0,
         });
         await this.schedule(store, now);
       } else if (progress.stage === "scoring") {
+        // Scoring is already claimed and running. Tell the reconnecting
+        // socket it is under way without starting another prover run; the
+        // single scoring run broadcasts its result to live sockets.
         safeSend(server, { type: "scoring" });
         for (let i = 0; i < 3; i++) safeSend(server, { type: "prover", index: i, state: "pending" });
-        await this.scoreAndFinish(server, att, iv, progress, now);
-        this.flushKicks(store);
       } else {
         safeSend(server, { type: "done", admitted: false, reason: "closed", busy: false });
         closeWs(server, 4001, "closed");
@@ -878,11 +900,50 @@ export class Ledger implements DurableObject {
     safeSend(ws, { type: "error", code: "unknown" });
   }
 
+  private interviewSockets(att: WsAttachment, primary?: WebSocket): WebSocket[] {
+    const out: WebSocket[] = [];
+    const seen = new Set<WebSocket>();
+    for (const other of this.ctx.getWebSockets()) {
+      const a = other.deserializeAttachment() as WsAttachment | null;
+      if (!a || a.mode !== "interview" || a.humanId !== att.humanId || a.interviewId !== att.interviewId) continue;
+      if (!seen.has(other)) {
+        seen.add(other);
+        out.push(other);
+      }
+    }
+    if (primary && !seen.has(primary)) out.push(primary);
+    return out;
+  }
+
+  private sendInterview(att: WsAttachment, data: unknown, primary?: WebSocket): void {
+    for (const target of this.interviewSockets(att, primary)) safeSend(target, data);
+  }
+
+  private storedAnswersPassTyping(answers: unknown): boolean {
+    try {
+      if (!Array.isArray(answers) || answers.length !== 3) return false;
+      for (const raw of answers) {
+        if (!raw || typeof raw !== "object") return false;
+        const a = raw as { text?: unknown; startedAt?: unknown; finishedAt?: unknown; edits?: unknown };
+        if (typeof a.text !== "string") return false;
+        if (typeof a.startedAt !== "number" || !Number.isFinite(a.startedAt)) return false;
+        if (typeof a.finishedAt !== "number" || !Number.isFinite(a.finishedAt)) return false;
+        if (!Array.isArray(a.edits)) return false;
+        const edits = a.edits as EditEvent[];
+        if (rebuild(edits) !== a.text) return false;
+        if (!typingFloor(edits, a.text, a.startedAt, a.finishedAt, "interview")) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private async failInterviewSocket(ws: WebSocket, store: Store, att: WsAttachment, iv: any, reason: string, busy: boolean, now: number): Promise<void> {
     store.failInterview(iv, reason, now);
     store.kicked.delete(att.humanId);
-    safeSend(ws, { type: "done", admitted: false, reason, busy });
-    closeWs(ws, 4001, reason);
+    this.sendInterview(att, { type: "done", admitted: false, reason, busy }, ws);
+    for (const target of this.interviewSockets(att, ws)) closeWs(target, 4001, reason);
   }
 
   private async handleInterviewMessage(ws: WebSocket, att: WsAttachment, msg: any, store: Store, now: number): Promise<void> {
@@ -892,16 +953,44 @@ export class Ledger implements DurableObject {
       closeWs(ws, 4002, "auth");
       return;
     }
-    const progress = store.interviewProgress(iv);
+    const session = store.getSession(att.tokenHash, now);
+    if (!session || session.human.id !== att.humanId ||
+        (session.human.status !== "applicant" && session.human.status !== "disputed")) {
+      safeSend(ws, { type: "error", code: "auth" });
+      closeWs(ws, 4002, "auth");
+      return;
+    }
+    let progress: InterviewProgress;
+    try {
+      progress = store.interviewProgress(iv);
+    } catch {
+      await this.failInterviewSocket(ws, store, att, iv, "closed", false, now);
+      return;
+    }
     if (progress.stage !== "asking") {
       safeSend(ws, { type: "error", code: "not_asking" });
       return;
     }
-    if (progress.questionStartedAt > 0 && now > progress.questionStartedAt + 45000) {
+    if (progress.questionStartedAt <= 0) {
+      safeSend(ws, { type: "error", code: "not_asking" });
+      return;
+    }
+    if (now >= progress.questionStartedAt + 45000) {
       await this.failInterviewSocket(ws, store, att, iv, "timeout", false, now);
       return;
     }
+    const replayOk = (): boolean => {
+      const lastSeq = typeof progress.lastSeq === "number" && Number.isInteger(progress.lastSeq) ? progress.lastSeq : 0;
+      return Number.isInteger(msg.index) && msg.index === progress.qIndex &&
+        typeof msg.nonce === "string" && msg.nonce.length > 0 &&
+        msg.nonce === progress.questionNonce &&
+        Number.isInteger(msg.seq) && msg.seq > lastSeq;
+    };
     if (msg.type === "edit") {
+      if (!replayOk()) {
+        safeSend(ws, { type: "error", code: "replay" });
+        return;
+      }
       const at = msg.at;
       const del = msg.del;
       const ins = msg.ins;
@@ -920,10 +1009,15 @@ export class Ledger implements DurableObject {
       }
       progress.draft = next;
       progress.edits.push({ t: now, at, del, ins });
+      progress.lastSeq = msg.seq;
       store.saveProgress(iv.id, progress);
       return;
     }
     if (msg.type === "final") {
+      if (!replayOk()) {
+        safeSend(ws, { type: "error", code: "replay" });
+        return;
+      }
       const text = msg.text;
       if (typeof text !== "string") {
         safeSend(ws, { type: "error", code: "typing" });
@@ -936,17 +1030,20 @@ export class Ledger implements DurableObject {
         await this.failInterviewSocket(ws, store, att, iv, "typing", false, now);
         return;
       }
-      progress.answers.push({
+      const answer = {
         text,
         startedAt: started,
         finishedAt: now,
         edits: progress.edits.slice(),
-      });
+      };
       if (progress.qIndex < 2) {
+        progress.answers.push(answer);
         progress.qIndex += 1;
         progress.questionStartedAt = now;
         progress.draft = "";
         progress.edits = [];
+        progress.questionNonce = randomId();
+        progress.lastSeq = 0;
         store.saveProgress(iv.id, progress);
         const questions = JSON.parse(iv.questions) as string[];
         safeSend(ws, {
@@ -956,89 +1053,175 @@ export class Ledger implements DurableObject {
           question: questions[progress.qIndex],
           startedAt: now,
           deadlineAt: now + 45000,
+          nonce: progress.questionNonce,
+          seq: 0,
         });
         await this.schedule(store, now);
         return;
       }
-      progress.stage = "scoring";
-      store.saveProgress(iv.id, progress);
+      const proposed: InterviewProgress = JSON.parse(JSON.stringify(progress));
+      proposed.answers.push(answer);
+      proposed.lastSeq = msg.seq;
+      const claimed = store.claimScoring(iv.id, proposed);
+      if (!claimed.ok) {
+        safeSend(ws, { type: "error", code: "replay" });
+        return;
+      }
       safeSend(ws, { type: "scoring" });
       for (let i = 0; i < 3; i++) safeSend(ws, { type: "prover", index: i, state: "pending" });
-      await this.scoreAndFinish(ws, att, iv, progress, now);
+      await this.scoreAndFinish(ws, att, iv, claimed.progress, claimed.claim, store, now);
       return;
     }
     safeSend(ws, { type: "error", code: "unknown" });
+  }
+
+  private finishScoring(
+    store: Store,
+    att: WsAttachment,
+    iv: any,
+    claim: string,
+    captured: InterviewProgress,
+    admitted: boolean,
+    failureReason: string,
+    busy: boolean,
+    finishedAt: number,
+  ): { admitted: boolean; cleared: boolean; status: string; reason: string; busy: boolean } | null {
+    let result: { admitted: boolean; cleared: boolean; status: string; reason: string; busy: boolean } | null = null;
+    store.db.tx(() => {
+      const currentIv = store.getInterview(iv.id);
+      if (!currentIv || currentIv.status !== "active") return;
+      let current: InterviewProgress;
+      try {
+        current = store.interviewProgress(currentIv);
+      } catch {
+        return;
+      }
+      if (current.stage !== "scoring" || current.scoringClaim !== claim) return;
+      current.stage = "done";
+      store.saveProgress(iv.id, current);
+      if (admitted) {
+        if (currentIv.code_hash.startsWith("dispute:")) {
+          const disputeId = currentIv.code_hash.slice("dispute:".length);
+          const resolved = store.resolveDispute(disputeId, true, finishedAt);
+          if (!resolved) {
+            store.failInterview(currentIv, "score", finishedAt);
+            result = { admitted: false, cleared: false, status: "", reason: "score", busy: false };
+            return;
+          }
+          store.acceptInterview(iv.id, "admitted");
+          const human = store.human(att.humanId);
+          result = { admitted: true, cleared: true, status: human?.status ?? "proven", reason: "", busy: false };
+        } else {
+          store.acceptInterview(iv.id, "admitted");
+          const scripted = captured.answers.some((a: any) => looksScripted(a.edits));
+          const human = store.admitApplicant(att.humanId, finishedAt, scripted);
+          result = { admitted: true, cleared: false, status: human.status, reason: "", busy: false };
+        }
+      } else {
+        store.failInterview(currentIv, failureReason, finishedAt);
+        result = { admitted: false, cleared: false, status: "", reason: failureReason, busy };
+      }
+    });
+    return result;
   }
 
   private async scoreAndFinish(
     ws: WebSocket,
     att: WsAttachment,
     iv: any,
-    progress: any,
+    captured: InterviewProgress,
+    claim: string,
+    store: Store,
     now: number,
   ): Promise<void> {
-    // Mark done before awaiting provers so a reconnect cannot score twice.
-    const captured = JSON.parse(JSON.stringify(progress));
-    captured.stage = "done";
-    const store = await this.store();
-    store.saveProgress(iv.id, captured);
-    const questions = JSON.parse(iv.questions) as string[];
-    const signal = serverProcessSignal(captured.answers);
-    const input = {
-      questions,
-      answers: captured.answers.map((a: any) => a.text as string),
-      timing: captured.answers.map((a: any) => ({
-        edits: a.edits.length,
-        durationMs: a.finishedAt - a.startedAt,
-      })),
-      process: {
-        score: signal.score.score,
-        verdict: signal.score.verdict,
-        reasons: signal.score.reasons,
-      },
+    const typingPassed = this.storedAnswersPassTyping(captured.answers);
+    if (!typingPassed) {
+      const finished = this.finishScoring(store, att, iv, claim, captured, false, "typing", false, Date.now());
+      if (!finished) return;
+      store.kicked.delete(att.humanId);
+      this.sendInterview(att, { type: "done", admitted: false, reason: "typing", busy: false }, ws);
+      for (const target of this.interviewSockets(att, ws)) closeWs(target, 4001, "typing");
+      return;
+    }
+    let input: {
+      questions: string[];
+      answers: string[];
+      timing: { edits: number; durationMs: number }[];
+      process: { score: number; verdict: string; reasons: string[] };
     };
-    const outcome = await runProvers(this.env.PROVER_URL, input, {
-      onResult: (index, r) => {
-        safeSend(ws, { type: "prover", index, state: r.ok && r.pass ? "green" : "red" });
-      },
-    });
+    try {
+      const questions = JSON.parse(iv.questions) as string[];
+      const signal = serverProcessSignal(captured.answers);
+      input = {
+        questions,
+        answers: captured.answers.map((a: any) => a.text as string),
+        timing: captured.answers.map((a: any) => ({
+          edits: a.edits.length,
+          durationMs: a.finishedAt - a.startedAt,
+        })),
+        process: {
+          score: signal.score.score,
+          verdict: signal.score.verdict,
+          reasons: signal.score.reasons,
+        },
+      };
+    } catch {
+      const finished = this.finishScoring(store, att, iv, claim, captured, false, "score", false, Date.now());
+      if (!finished) return;
+      store.kicked.delete(att.humanId);
+      this.sendInterview(att, { type: "done", admitted: false, reason: "score", busy: false }, ws);
+      for (const target of this.interviewSockets(att, ws)) closeWs(target, 4001, "score");
+      return;
+    }
+    let decided = false;
+    let outcome: Awaited<ReturnType<typeof runProvers>>;
+    try {
+      outcome = await runProvers(this.env.PROVER_URL, input, {
+        onResult: (index, r) => {
+          if (decided) return;
+          const cur = store.getInterview(iv.id);
+          if (!cur || cur.status !== "active") return;
+          try {
+            const p = store.interviewProgress(cur);
+            if (p.stage !== "scoring" || p.scoringClaim !== claim) return;
+          } catch {
+            return;
+          }
+          this.sendInterview(att, { type: "prover", index, state: r.ok && r.pass ? "green" : "red" }, ws);
+        },
+      });
+    } catch {
+      outcome = { results: [], passCount: 0, admitted: false, busy: true };
+    }
     const finishedAt = Date.now();
-    const typingPassed = true;
     const admitted = outcome.admitted && typingPassed;
-    if (admitted) {
-      if (iv.code_hash.startsWith("dispute:")) {
-        const disputeId = iv.code_hash.slice("dispute:".length);
-        const resolved = store.resolveDispute(disputeId, true, finishedAt);
-        if (!resolved) {
-          await this.failInterviewSocket(ws, store, att, iv, "score", false, finishedAt);
-          return;
-        }
-        store.acceptInterview(iv.id, "admitted");
-        const human = store.human(att.humanId);
-        safeSend(ws, { type: "done", admitted: true, status: human?.status ?? "proven", cleared: true });
-        closeWs(ws, 1000, "done");
-        this.storeKickRemove(store, att.humanId);
-      } else {
-        store.acceptInterview(iv.id, "admitted");
-        const scripted = captured.answers.some((a: any) => looksScripted(a.edits));
-        const human = store.admitApplicant(att.humanId, finishedAt, scripted);
-        safeSend(ws, { type: "done", admitted: true, status: human.status, cleared: false });
-        closeWs(ws, 1000, "done");
-        this.storeKickRemove(store, att.humanId);
-      }
+    const busy = outcome.busy;
+    const reason = busy ? "busy" : "score";
+    decided = true;
+    const finished = this.finishScoring(
+      store, att, iv, claim, captured, admitted, reason, busy && !admitted, finishedAt,
+    );
+    if (!finished) return; // decided elsewhere or interview closed: late result cannot change it
+    if (finished.admitted) {
+      this.sendInterview(att, {
+        type: "done",
+        admitted: true,
+        status: finished.status,
+        cleared: finished.cleared,
+      }, ws);
+      for (const target of this.interviewSockets(att, ws)) closeWs(target, 1000, "done");
+      store.kicked.delete(att.humanId);
       await this.schedule(store, finishedAt);
       return;
     }
-    const busy = outcome.busy;
-    const reason = busy ? "busy" : "score";
-    store.failInterview(iv, reason, finishedAt);
     store.kicked.delete(att.humanId);
-    safeSend(ws, { type: "done", admitted: false, reason, busy });
-    closeWs(ws, 4001, reason);
-  }
-
-  private storeKickRemove(store: Store, humanId: string): void {
-    store.kicked.delete(humanId);
+    this.sendInterview(att, {
+      type: "done",
+      admitted: false,
+      reason: finished.reason,
+      busy: finished.busy,
+    }, ws);
+    for (const target of this.interviewSockets(att, ws)) closeWs(target, 4001, finished.reason);
   }
 }
 
