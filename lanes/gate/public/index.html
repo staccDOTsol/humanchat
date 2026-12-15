@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0f14">
+  <title>humanchat</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main id="app">
+    <section id="view-loading" class="screen" data-testid="screen-loading" aria-live="polite">
+      <p class="muted">One moment</p>
+    </section>
+
+    <section id="view-landing" class="screen" data-testid="screen-landing" hidden>
+      <h1 data-testid="landing-line">Humans chat with humans. Every human here was vouched for.</h1>
+      <button id="landing-login" class="primary" type="button" data-testid="landing-login-btn">Sign in with a passkey</button>
+      <p id="landing-msg" class="status" data-testid="landing-msg" aria-live="polite"></p>
+    </section>
+
+    <section id="view-join" class="screen" data-testid="screen-join" hidden>
+      <h1>You were invited.</h1>
+      <p class="lead">Create one passkey to start.</p>
+      <button id="join-btn" class="primary" type="button" data-testid="join-btn">Create passkey</button>
+      <p id="join-msg" class="status" data-testid="join-msg" aria-live="polite"></p>
+    </section>
+
+    <section id="view-login" class="screen" data-testid="screen-login" hidden>
+      <h1>Welcome back.</h1>
+      <p class="lead">Use your passkey to sign in.</p>
+      <button id="login-btn" class="primary" type="button" data-testid="login-btn">Continue with passkey</button>
+      <p id="login-msg" class="status" data-testid="login-msg" aria-live="polite"></p>
+    </section>
+
+    <section id="view-interview" class="screen" data-testid="screen-interview" hidden>
+      <div class="topline">
+        <span class="pill" data-testid="interview-step">1 / 3</span>
+        <div class="ring-wrap" aria-label="Time left">
+          <svg class="ring" viewBox="0 0 64 64" aria-hidden="true">
+            <circle class="ring-track" cx="32" cy="32" r="27"></circle>
+            <circle id="interview-ring" class="ring-fill" cx="32" cy="32" r="27"></circle>
+          </svg>
+          <span id="interview-timer" class="ring-text" data-testid="interview-timer">45</span>
+        </div>
+      </div>
+      <h1 id="interview-question" class="question" data-testid="interview-question">Get ready.</h1>
+      <label class="sr-only" for="interview-answer">Your answer</label>
+      <textarea id="interview-answer" data-testid="interview-answer" maxlength="280" rows="3" autocomplete="off" autocapitalize="sentences" spellcheck="false" disabled></textarea>
+      <div class="row">
+        <button id="interview-send" class="primary" type="button" data-testid="interview-send-btn" disabled>Send answer</button>
+      </div>
+      <div class="provers" data-testid="interview-provers" aria-label="Checks">
+        <span class="dot" data-testid="prover-dot-0" title="Check one"></span>
+        <span class="dot" data-testid="prover-dot-1" title="Check two"></span>
+        <span class="dot" data-testid="prover-dot-2" title="Check three"></span>
+      </div>
+      <p id="interview-status" class="status" data-testid="interview-status" aria-live="polite">Type your answer.</p>
+      <div class="row">
+        <button id="interview-retry" class="primary" type="button" data-testid="interview-retry-btn" hidden>Try again</button>
+      </div>
+    </section>
+
+    <section id="view-dispute" class="screen" data-testid="screen-dispute" hidden>
+      <h1>Quick check needed.</h1>
+      <p class="lead">Confirm your passkey, then answer three short questions.</p>
+      <button id="dispute-start" class="primary" type="button" data-testid="dispute-start-btn">Start check</button>
+      <p id="dispute-msg" class="status" data-testid="dispute-msg" aria-live="polite"></p>
+    </section>
+
+    <section id="view-chat" class="screen chat-screen" data-testid="screen-chat" hidden>
+      <header class="chat-head">
+        <div class="who">
+          <span id="chat-name" class="name" data-testid="chat-name">...</span>
+          <span id="chat-room" class="pill" data-testid="chat-room">lounge</span>
+        </div>
+        <div class="head-right">
+          <div class="score" aria-label="Standing">
+            <span id="chat-standing" class="score-num" data-testid="chat-standing">0</span>
+            <span class="score-label">standing</span>
+          </div>
+          <button id="chat-more" class="secondary more-btn" type="button" data-testid="chat-more-btn" aria-label="More" aria-expanded="false" aria-controls="chat-more-panel">More</button>
+        </div>
+      </header>
+
+      <div id="chat-more-panel" class="inline-panel more-panel" data-testid="chat-more-panel" hidden>
+        <h2 class="more-title">Public forks</h2>
+        <p id="chat-forks-status" class="status" data-testid="chat-forks-status" aria-live="polite"></p>
+        <ul id="chat-forks-list" class="forks-list" data-testid="chat-forks-list"></ul>
+      </div>
+
+      <div class="chat-actions">
+        <button id="chat-reauth" class="secondary" type="button" data-testid="chat-reauth-btn" hidden>Verify again</button>
+        <button id="chat-presale" class="secondary" type="button" data-testid="chat-presale-btn">Hold my spot</button>
+        <span id="chat-presale-state" class="pill" data-testid="chat-presale-state">No spot held</span>
+        <button id="chat-vouch" class="secondary" type="button" data-testid="chat-vouch-btn">Invite a friend</button>
+        <button id="chat-name-edit" class="secondary" type="button" data-testid="chat-name-edit-btn">Edit name</button>
+        <button id="chat-logout" class="secondary" type="button" data-testid="chat-logout-btn">Sign out</button>
+      </div>
+      <div id="chat-vouch-row" class="inline-panel" hidden>
+        <label for="chat-vouch-link">Invite link</label>
+        <input id="chat-vouch-link" data-testid="chat-vouch-link" readonly>
+      </div>
+      <div id="chat-name-row" class="inline-panel" hidden>
+        <label for="chat-new-name">New name</label>
+        <div class="row tight">
+          <input id="chat-new-name" data-testid="chat-new-name" placeholder="Calm Otter 123" autocomplete="off">
+          <button id="chat-save-name" class="secondary" type="button" data-testid="chat-save-name-btn">Save name</button>
+        </div>
+      </div>
+
+      <ol id="chat-messages" class="messages" data-testid="chat-messages" role="log" aria-live="polite" aria-label="Messages"></ol>
+
+      <form id="chat-form" class="composer" autocomplete="off">
+        <label class="sr-only" for="chat-input">Message</label>
+        <textarea id="chat-input" data-testid="chat-input" rows="1" maxlength="500" placeholder="Say something" spellcheck="false" disabled></textarea>
+        <button id="chat-send" class="primary" type="submit" data-testid="chat-send-btn" disabled>Send</button>
+      </form>
+      <p id="chat-msg" class="status" data-testid="chat-msg" aria-live="polite"></p>
+    </section>
+
+    <section id="view-gone" class="screen" data-testid="screen-gone" hidden>
+      <h1>Access ended.</h1>
+      <p class="lead">This passkey can no longer enter.</p>
+      <a class="link" href="/" data-testid="gone-home-link">Back to start</a>
+    </section>
+  </main>
+  <script src="/app.js" defer></script>
+</body>
+</html>

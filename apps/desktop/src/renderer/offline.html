@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:">
+  <meta name="color-scheme" content="dark">
+  <title>humanchat</title>
+  <link rel="stylesheet" href="offline.css">
+</head>
+<body>
+  <div class="ambient" aria-hidden="true">
+    <span class="glow glow-a"></span>
+    <span class="glow glow-b"></span>
+    <span class="glow glow-c"></span>
+    <span class="grid"></span>
+    <span class="vignette"></span>
+  </div>
+
+  <main id="offline" data-state="connecting" data-testid="offline-screen">
+    <section class="hero">
+      <p class="eyebrow"><span class="pulse" aria-hidden="true"></span>Vouched humans only</p>
+      <h1>Humans chat<br>with humans.</h1>
+      <p class="sub">Every human here was vouched for.</p>
+    </section>
+
+    <section class="status-card" aria-live="polite">
+      <div class="status-top">
+        <div class="signal" aria-hidden="true">
+          <svg viewBox="0 0 64 64" fill="none">
+            <circle class="signal-track" cx="32" cy="32" r="25"></circle>
+            <circle class="signal-arc" cx="32" cy="32" r="25"></circle>
+            <circle class="signal-core" cx="32" cy="32" r="5"></circle>
+          </svg>
+        </div>
+        <div class="status-copy">
+          <h2 id="state-title" data-testid="offline-title">Connecting to humanchat</h2>
+          <p id="state-body" data-testid="offline-body">One moment. We're finding the room.</p>
+        </div>
+      </div>
+      <div class="retry-meter" aria-hidden="true"><span id="retry-fill"></span></div>
+      <div class="status-foot">
+        <span id="retry-note" class="note" data-testid="offline-note">Checking the connection…</span>
+        <button id="retry-btn" class="primary" type="button" data-testid="offline-retry-btn" disabled>Try again</button>
+      </div>
+    </section>
+
+    <section class="needs" aria-label="What you need">
+      <div class="need">
+        <span class="need-icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 20 20" fill="none"><path d="M10 2.6c2.6 0 4.6 2 4.6 4.6 0 1.7-.8 3-1.7 4.1-.8.9-1.4 1.9-1.4 3.2v.4H8.5v-.4c0-1.3-.6-2.3-1.4-3.2C6.2 10.2 5.4 8.9 5.4 7.2c0-2.6 2-4.6 4.6-4.6z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M8.3 16.8h3.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        </span>
+        <div>
+          <b>Passkey</b>
+          <small>Sign in with your device.</small>
+        </div>
+      </div>
+      <div class="need">
+        <span class="need-icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 20 20" fill="none"><path d="M8.5 11.5l3-3M7 13l-1.2 1.2a2.7 2.7 0 01-3.8-3.8L3.8 8.6M13 7l1.2-1.2a2.7 2.7 0 013.8 3.8L16.2 11.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        </span>
+        <div>
+          <b>Invite</b>
+          <small>A friend's link gets you in.</small>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="offline.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+node_modules/
+release/
+.DS_Store
+*.log
+test/e2e/.tmp/
+screenshots/*.tmp.png

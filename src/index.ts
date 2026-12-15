@@ -1,0 +1,1079 @@
+import { cfDb } from "./db";
+import { Store, StoreError, type Human } from "./store";
+import {
+  makePseudonym, ipPrefix, randomB64u, randomId, rebuild, typingFloor, looksScripted,
+  validName, type EditEvent,
+} from "./typing";
+import {
+  authenticationOptions, registrationOptions, challengeFromResponse,
+  verifyAuthentication, verifyRegistration,
+} from "./webauthn";
+import {
+  sha256HexSync, audienceNullifier, signTicket, verifyTicket,
+  publicJwks, isTicketAudience,
+} from "./tickets";
+import { runProvers } from "./provers";
+import { serverProcessSignal } from "./poh";
+import { applyEdit } from "./typing";
+
+export interface Env {
+  ASSETS: Fetcher;
+  LEDGER: DurableObjectNamespace;
+  RP_ID: string;
+  ORIGIN: string;
+  PROVER_URL: string;
+  DISPUTE_SECONDS?: string;
+  FOUNDER_STANDING?: string;
+  STANDING_PER_DAY?: string;
+  STANDING_CAP?: string;
+  VOUCH_STAKE?: string;
+  VOUCH_LOCK_DAYS?: string;
+  PRESALE_CAP?: string;
+  FOUNDER_CODE?: string;
+  TICKET_KEY?: string;
+}
+
+function num(value: string | undefined, fallback: number): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+const COOKIE = "__Host-hc";
+
+// Keep in sync with public/.well-known/apple-app-site-association.
+const APPLE_APP_SITE_ASSOCIATION = JSON.stringify({
+  webcredentials: {
+    apps: ["38DS45YWYM.fyi.humanchat.app"],
+  },
+}, null, 2) + "\n";
+
+function json(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      ...extraHeaders,
+    },
+  });
+}
+
+function fail(error: string, status = 400): Response {
+  return json({ ok: false, error }, status);
+}
+
+function cookieToken(request: Request): string | null {
+  const raw = request.headers.get("cookie") ?? "";
+  for (const part of raw.split(";")) {
+    const [k, ...rest] = part.trim().split("=");
+    if (k === COOKIE) return rest.join("=") || null;
+  }
+  return null;
+}
+
+function sessionCookie(token: string, maxAge = 43200): string {
+  return `${COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAge}`;
+}
+
+function originOk(request: Request, env: Env): boolean {
+  return request.headers.get("origin") === env.ORIGIN &&
+    request.headers.get("sec-fetch-site") === "same-origin";
+}
+
+interface WsAttachment {
+  wsId: string;
+  humanId: string;
+  tokenHash: string;
+  mode: "chat" | "interview";
+  room: string;
+  interviewId?: string;
+}
+
+interface SessionInfo {
+  human: Human;
+  freshUntil: number;
+  expiresAt: number;
+  tokenHash: string;
+}
+
+function publicHuman(store: Store, h: Human, session?: SessionInfo | null, now = Date.now()): Record<string, unknown> {
+  const active = store.latestActiveInterview(h.id);
+  const dispute = h.status === "disputed" ? store.openDisputeFor(h.id) : null;
+  const out: Record<string, unknown> = {
+    id: h.id,
+    name: h.name,
+    nameEdited: h.name_edited === 1,
+    status: h.status,
+    standing: store.balance(h.id),
+    freshUntil: session?.freshUntil ?? 0,
+    fresh: !!session && session.freshUntil > now,
+    presaleHeld: store.presaleHeld(h.id),
+    frozen: h.frozen === 1,
+  };
+  if (active) out.activeInterviewId = active.id;
+  if (dispute) out.disputeDeadlineAt = dispute.deadline_at;
+  return out;
+}
+
+function parseBody(request: Request): Promise<any> {
+  return request.json().then((v) => (v && typeof v === "object" ? v : {})).catch(() => null);
+}
+
+function ipOf(request: Request): string {
+  return request.headers.get("cf-connecting-ip") || "127.0.0.1";
+}
+
+function ipKeyOf(request: Request): string {
+  return sha256HexSync("humanchat-ip\0" + ipOf(request));
+}
+
+function safeSend(ws: WebSocket, data: unknown): void {
+  try {
+    ws.send(JSON.stringify(data));
+  } catch {
+    // socket already closed
+  }
+}
+
+function closeWs(ws: WebSocket, code: number, reason: string): void {
+  try {
+    ws.close(code, reason);
+  } catch {
+    // already closed
+  }
+}
+
+export class Ledger implements DurableObject {
+  ctx: DurableObjectState;
+  env: Env;
+  private storePromise: Promise<Store> | null = null;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+
+  async store(): Promise<Store> {
+    if (!this.storePromise) {
+      this.storePromise = (async () => {
+        const sql = this.ctx.storage.sql;
+        const db = cfDb(sql, (fn) => this.ctx.storage.transactionSync(fn));
+        const founderCodeHash = this.env.FOUNDER_CODE ? sha256HexSync(this.env.FOUNDER_CODE) : "";
+        const store = new Store(db, {
+          disputeSeconds: num(this.env.DISPUTE_SECONDS, 86400),
+          founderCodeHash,
+          founderStanding: num(this.env.FOUNDER_STANDING, 1000),
+          standingPerDay: num(this.env.STANDING_PER_DAY, 3),
+          standingCap: num(this.env.STANDING_CAP, 100),
+          vouchStake: num(this.env.VOUCH_STAKE, 25),
+          vouchLockDays: num(this.env.VOUCH_LOCK_DAYS, 14),
+          presaleCap: num(this.env.PRESALE_CAP, 100),
+          forkSecret: this.env.TICKET_KEY ?? "",
+        });
+        const now = Date.now();
+        store.processDue(now);
+        this.flushKicks(store);
+        return store;
+      })();
+    }
+    return this.storePromise;
+  }
+
+  async schedule(store: Store, now: number): Promise<void> {
+    const next = store.nextDueAt(now);
+    if (next === null) return;
+    try {
+      await this.ctx.storage.setAlarm(next > now ? next : now + 1000);
+    } catch {
+      // alarms unavailable in some local test contexts
+    }
+  }
+
+  async alarm(): Promise<void> {
+    const store = await this.store();
+    const now = Date.now();
+    store.processDue(now);
+    this.flushKicks(store);
+    await this.schedule(store, now);
+  }
+
+  flushKicks(store: Store): void {
+    const notices = store.drainSlashNotices();
+    const ids = store.drainKicked();
+    if (!notices.length && !ids.length) return;
+    const set = new Set(ids);
+    const noticesByHuman = new Map<string, typeof notices>();
+    for (const notice of notices) {
+      const list = noticesByHuman.get(notice.humanId);
+      if (list) list.push(notice);
+      else noticesByHuman.set(notice.humanId, [notice]);
+    }
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = ws.deserializeAttachment() as WsAttachment | null;
+      if (!att) continue;
+      const list = noticesByHuman.get(att.humanId);
+      if (list) {
+        for (const notice of list) {
+          safeSend(ws, {
+            type: "slash",
+            removed: notice.removed,
+            you: {
+              standing: notice.standing,
+              delta: notice.delta,
+              slashes: notice.slashes,
+              frozen: notice.frozen,
+              status: notice.status,
+              reprove: notice.reprove,
+            },
+          });
+        }
+      }
+      if (!set.has(att.humanId)) continue;
+      if (att.mode === "interview") safeSend(ws, { type: "done", admitted: false, reason: "closed", busy: false });
+      else safeSend(ws, { type: "error", code: "closed" });
+      closeWs(ws, 4001, "closed");
+    }
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const store = await this.store();
+    const url = new URL(request.url);
+    const path = url.pathname;
+
+    if (path === "/ws") return this.handleUpgrade(request, store, url);
+
+    if (path === "/forks.json") {
+      if (request.method !== "GET") return fail("method", 405);
+      return json({ forks: store.forksList() });
+    }
+    if (path === "/.well-known/humanchat-keys.json") {
+      if (request.method !== "GET") return fail("method", 405);
+      if (!this.env.TICKET_KEY) return fail("server", 503);
+      return json(publicJwks(this.env.TICKET_KEY));
+    }
+    if (path.startsWith("/api/")) return this.handleApi(request, store, path);
+    return fail("not_found", 404);
+  }
+
+  private async sessionFrom(request: Request, store: Store, now: number): Promise<SessionInfo | null> {
+    const token = cookieToken(request);
+    if (!token) return null;
+    const tokenHash = sha256HexSync(token);
+    const s = store.getSession(tokenHash, now);
+    if (!s) return null;
+    return { human: s.human, freshUntil: s.freshUntil, expiresAt: s.expiresAt, tokenHash };
+  }
+
+  private async handleApi(request: Request, store: Store, path: string): Promise<Response> {
+    const now = Date.now();
+    const method = request.method;
+    if (method !== "GET" && method !== "POST") return fail("method", 405);
+    if (method === "POST" && !originOk(request, this.env)) return fail("origin", 403);
+
+    let body: any = {};
+    if (method === "POST") {
+      body = await parseBody(request);
+      if (body === null) return fail("bad_json", 400);
+    }
+
+    const route = method + " " + path;
+    try {
+      switch (route) {
+        case "GET /api/me": {
+          const sess = await this.sessionFrom(request, store, now);
+          if (!sess) return fail("auth", 401);
+          return json({ ok: true, human: publicHuman(store, sess.human, sess, now) });
+        }
+        case "GET /api/advanced": {
+          const sess = await this.sessionFrom(request, store, now);
+          if (!sess) return fail("auth", 401);
+          return json({ ok: true, ...store.advancedFor(sess.human.id, now) });
+        }
+        case "POST /api/join/options": {
+          const code = typeof body.code === "string" ? body.code.trim() : "";
+          if (!code || code.length > 256) return fail("invalid_code", 400);
+          store.unlockExpired(now);
+          const codeHash = sha256HexSync(code);
+          const valid = store.validateCodeHash(codeHash, now);
+          if (!valid) return fail("invalid_code", 400);
+          const ipKey = ipKeyOf(request);
+          const limited = store.canStartInterview(codeHash, ipKey, now);
+          if (!limited.ok) return fail(limited.error, 429);
+          const humanId = randomId();
+          const name = makePseudonym();
+          const options = await registrationOptions(this.env, humanId, name);
+          const challenge = options.challenge as string;
+          store.saveChallenge(challenge, "register", now, {
+            codeHash,
+            founder: valid.kind === "founder",
+            voucherId: valid.kind === "vouch" ? valid.voucherId : null,
+            humanId,
+            name,
+            ipKey,
+            ipPrefix: ipPrefix(ipOf(request)),
+          });
+          return json({ ok: true, options });
+        }
+        case "POST /api/register": {
+          const response = body.response;
+          const challenge = challengeFromResponse(response);
+          if (!challenge) return fail("webauthn_registration", 400);
+          const meta = store.peekChallenge(challenge, "register", now);
+          if (!meta) return fail("challenge_used", 400);
+          let reg;
+          try {
+            reg = await verifyRegistration(this.env, response, challenge);
+          } catch {
+            return fail("webauthn_registration", 400);
+          }
+          const token = randomB64u(32);
+          const tokenHash = sha256HexSync(token);
+          try {
+            const { human, interview } = store.completeRegistration({
+              challenge,
+              humanId: meta.humanId,
+              name: meta.name,
+              credentialId: reg.credentialId,
+              publicKey: reg.publicKey,
+              codeHash: meta.codeHash,
+              founder: !!meta.founder,
+              voucherId: meta.voucherId ?? null,
+              ipKey: meta.ipKey,
+              ipPrefix: meta.ipPrefix,
+              tokenHash,
+              seed: randomB64u(16),
+              now,
+            });
+            await this.schedule(store, now);
+            return json(
+              { ok: true, status: human.status, interviewId: interview.id },
+              200,
+              { "set-cookie": sessionCookie(token) },
+            );
+          } catch (e) {
+            if (e instanceof StoreError) {
+              const status = e.code.startsWith("rate_") ? 429 : e.code === "cred_exists" ? 409 : 400;
+              return fail(e.code, status);
+            }
+            throw e;
+          }
+        }
+        case "POST /api/login/options": {
+          const options = await authenticationOptions(this.env);
+          store.saveChallenge(options.challenge as string, "login", now, {});
+          return json({ ok: true, options });
+        }
+        case "POST /api/login/verify": {
+          const response = body.response;
+          const challenge = challengeFromResponse(response);
+          if (!challenge) return fail("invalid", 401);
+          const meta = store.peekChallenge(challenge, "login", now);
+          if (!meta) return fail("challenge_used", 401);
+          const credId = typeof response?.id === "string" ? response.id : "";
+          const cred = store.getCredential(credId);
+          if (!cred) return fail("invalid", 401);
+          const h = store.human(cred.human_id);
+          if (!h || h.status === "removed") return fail("invalid", 401);
+          let newCounter = 0;
+          try {
+            const verified = await verifyAuthentication(this.env, response, challenge, {
+              id: cred.id, publicKey: cred.public_key, counter: cred.counter,
+            });
+            newCounter = verified.newCounter;
+          } catch {
+            return fail("webauthn_authentication", 401);
+          }
+          const token = randomB64u(32);
+          const tokenHash = sha256HexSync(token);
+          try {
+            const logged = store.completeLogin(challenge, tokenHash, h.id, cred.id, newCounter, now);
+            await this.schedule(store, now);
+            const sess: SessionInfo = { human: logged, freshUntil: now + 30 * 60000, expiresAt: now + 12 * 3600000, tokenHash };
+            return json(
+              { ok: true, human: publicHuman(store, logged, sess, now) },
+              200,
+              { "set-cookie": sessionCookie(token) },
+            );
+          } catch (e) {
+            if (e instanceof StoreError) return fail(e.code, 401);
+            throw e;
+          }
+        }
+        case "POST /api/reauth/options": {
+          const sess = await this.sessionFrom(request, store, now);
+          if (!sess) return fail("auth", 401);
+          const options = await authenticationOptions(this.env, store.humanCredentialIds(sess.human.id));
+          store.saveChallenge(options.challenge as string, "reauth", now, { humanId: sess.human.id });
+          return json({ ok: true, options });
+        }
+        case "POST /api/reauth/verify": {
+          const sess = await this.sessionFrom(request, store, now);
+          if (!sess) return fail("auth", 401);
+          const response = body.response;
+          const challenge = challengeFromResponse(response);
+          if (!challenge) return fail("invalid", 401);
+          const meta = store.peekChallenge(challenge, "reauth", now);
+          if (!meta || meta.humanId !== sess.human.id) return fail("challenge_used", 401);
+          const credId = typeof response?.id === "string" ? response.id : "";
+          const cred = store.getCredential(credId);
+          if (!cred || cred.human_id !== sess.human.id) return fail("invalid", 401);
+          let newCounter = 0;
+          try {
+            const verified = await verifyAuthentication(this.env, response, challenge, {
+              id: cred.id, publicKey: cred.public_key, counter: cred.counter,
+            });
+            newCounter = verified.newCounter;
+          } catch {
+            return fail("webauthn_authentication", 401);
+          }
+          try {
+            store.completeReauth(challenge, sess.tokenHash, sess.human.id, cred.id, newCounter, now);
+            return json({ ok: true, freshUntil: now + 30 * 60000 });
+          } catch (e) {
+            if (e instanceof StoreError) return fail(e.code, 401);
+            throw e;
+          }
+        }
+        case "POST /api/device/options": {
+          const sess = await this.sessionFrom(request, store, now);
+          if (!sess) return fail("auth", 401);
+          if (sess.human.status !== "proven") return fail("proven_only", 403);
+          const ids = store.humanCredentialIds(sess.human.id);
+          const options = await registrationOptions(this.env, sess.human.id, sess.human.name, ids);
+          store.saveChallenge(options.challenge as string, "device", now, { humanId: sess.human.id });
+          return json({ ok: true, options });
+        }
+        case "POST /api/device/verify": {
+          const sess = await this.sessionFrom(request, store, now);
+          if (!sess) return fail("auth", 401);
+          if (sess.human.status !== "proven") return fail("proven_only", 403);
+          const response = body.response;
+          const challenge = challengeFromResponse(response);
+          if (!challenge) return fail("webauthn_registration", 400);
+          const meta = store.peekChallenge(challenge, "device", now);
+          if (!meta || meta.humanId !== sess.human.id) return fail("challenge_used", 400);
+          let reg;
+          try {
+            reg = await verifyRegistration(this.env, response, challenge);
+          } catch {
+            return fail("webauthn_registration", 400);
+          }
+          try {
+            store.completeDevice(challenge, sess.human.id, reg.credentialId, reg.publicKey, now);
+            return json({ ok: true });
+          } catch (e) {
+            if (e instanceof StoreError) return fail(e.code, e.code === "cred_exists" ? 409 : 403);
+            throw e;
+          }
+        }
+        case "POST /api/logout": {
+          const sess = await this.sessionFrom(request, store, now);
+          if (!sess) return fail("auth", 401);
+          store.deleteSession(sess.tokenHash);
+          return json({ ok: true }, 200, { "set-cookie": sessionCookie("", 0) });
+        }
+        case "POST /api/name": {
+          const sess = await this.sessionFrom(request, store, now);
+          if (!sess) return fail("auth", 401);
+          if (sess.human.status !== "probation" && sess.human.status !== "proven") return fail("not_allowed", 403);
+          const name = typeof body.name === "string" ? body.name.trim() : "";
+          if (!validName(name)) return fail("invalid_name", 400);
+          const res = store.rename(sess.human.id, name, now);
+          if (!res.ok) return fail(res.error, res.error === "once" ? 409 : 400);
+          return json({ ok: true, name });
+        }
+        case "POST /api/vouch": {
+          const sess = await this.sessionFrom(request, store, now);
+          if (!sess) return fail("auth", 401);
+          if (sess.human.status !== "proven") return fail("proven_only", 403);
+          const code = randomB64u(16);
+          const res = store.createVouch(sess.human.id, sha256HexSync(code), now);
+          if (!res.ok) {
+            const status = res.error === "live_code" ? 409 : 403;
+            return fail(res.error, status);
+          }
+          await this.schedule(store, now);
+          return json({ ok: true, code, path: "/v/" + code, expiresAt: res.expiresAt });
+        }
+        case "POST /api/flag": {
+          const sess = await this.sessionFrom(request, store, now);
+          if (!sess) return fail("auth", 401);
+          if (sess.human.status !== "proven") return fail("proven_only", 403);
+          let targetId: string | null = null;
+          if (typeof body.targetId === "string") targetId = body.targetId;
+          else if (Number.isInteger(body.messageId)) targetId = store.messageAuthor(body.messageId);
+          if (!targetId) return fail("not_found", 404);
+          const res = store.flagHuman(sess.human.id, targetId, now);
+          if (!res.ok) {
+            const status = res.error === "not_found" ? 404 : res.error === "open_dispute" || res.error === "not_allowed" ? 409 : 403;
+            return fail(res.error, status);
+          }
+          await this.schedule(store, now);
+          this.flushKicks(store);
+          return json({ ok: true, disputeId: res.disputeId });
+        }
+        case "POST /api/presale/reserve": {
+          const sess = await this.sessionFrom(request, store, now);
+          if (!sess) return fail("auth", 401);
+          if (sess.human.status !== "proven") return fail("proven_only", 403);
+          const res = store.reservePresale(sess.human.id, now);
+          if (!res.ok) return fail(res.error, 409);
+          return json({ ok: true, held: true });
+        }
+        case "POST /api/presale/cancel": {
+          const sess = await this.sessionFrom(request, store, now);
+          if (!sess) return fail("auth", 401);
+          if (sess.human.status !== "proven") return fail("proven_only", 403);
+          store.cancelPresale(sess.human.id, now);
+          return json({ ok: true, held: false });
+        }
+        case "POST /api/ticket": {
+          const sess = await this.sessionFrom(request, store, now);
+          if (!sess) return fail("auth", 401);
+          if (sess.human.status !== "proven") return fail("proven_only", 403);
+          if (!isTicketAudience(body.audience)) return fail("bad_audience", 400);
+          if (!this.env.TICKET_KEY) return fail("server", 503);
+          const subject = audienceNullifier(this.env.TICKET_KEY, body.audience, sess.human.id);
+          const signed = signTicket(this.env.TICKET_KEY, {
+            audience: body.audience, subject, issuer: this.env.ORIGIN, now,
+          });
+          return json({ ok: true, ticket: signed.ticket, audience: body.audience, expiresAt: signed.expiresAt });
+        }
+        case "POST /api/ticket/redeem": {
+          if (!this.env.TICKET_KEY) return fail("server", 503);
+          const verified = verifyTicket(this.env.TICKET_KEY, body.ticket, {
+            issuer: this.env.ORIGIN, now,
+          });
+          if (!verified.ok) return fail("invalid", 401);
+          const burned = store.burnJti(verified.jti, verified.exp * 1000, now);
+          if (!burned) return fail("used", 409);
+          return json({ ok: true, audience: verified.audience, subject: verified.subject, exp: verified.exp });
+        }
+        case "POST /api/interview/retry": {
+          const sess = await this.sessionFrom(request, store, now);
+          if (!sess) return fail("auth", 401);
+          if (sess.human.status !== "applicant") return fail("applicant_only", 403);
+          if (store.latestActiveInterview(sess.human.id)) return fail("active_interview", 409);
+          const latest = store.latestInterview(sess.human.id);
+          const ipKey = latest?.ip_key ?? ipKeyOf(request);
+          const prefix = latest?.ip_prefix ?? ipPrefix(ipOf(request));
+          const created = store.createInterview(
+            sess.human.id, sess.human.join_code_hash, ipKey, prefix, randomB64u(16), now,
+          );
+          if (!created.ok) return fail(created.error, 429);
+          await this.schedule(store, now);
+          return json({ ok: true, interviewId: created.interview.id });
+        }
+        case "POST /api/dispute/start": {
+          const sess = await this.sessionFrom(request, store, now);
+          if (!sess) return fail("auth", 401);
+          if (sess.human.status !== "disputed") return fail("not_disputed", 403);
+          if (sess.freshUntil <= now) return fail("fresh_required", 403);
+          const dispute = store.openDisputeFor(sess.human.id);
+          if (!dispute) return fail("no_dispute", 409);
+          const active = store.latestActiveInterview(sess.human.id);
+          if (active && active.code_hash === "dispute:" + dispute.id) {
+            return json({ ok: true, interviewId: active.id });
+          }
+          const latest = store.latestInterview(sess.human.id);
+          const ipKey = latest?.ip_key ?? ipKeyOf(request);
+          const prefix = latest?.ip_prefix ?? ipPrefix(ipOf(request));
+          const created = store.createInterview(
+            sess.human.id, "dispute:" + dispute.id, ipKey, prefix, randomB64u(16), now,
+          );
+          if (!created.ok) return fail(created.error, 429);
+          await this.schedule(store, now);
+          return json({ ok: true, interviewId: created.interview.id });
+        }
+        default:
+          return fail("not_found", 404);
+      }
+    } catch (e) {
+      if (e instanceof StoreError) return fail(e.code, 400);
+      return fail("server", 500);
+    }
+  }
+
+  // ---- WebSocket upgrade and events ----
+  private async handleUpgrade(request: Request, store: Store, url: URL): Promise<Response> {
+    if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return fail("upgrade", 426);
+    if (!originOk(request, this.env)) return fail("origin", 403);
+    const now = Date.now();
+    const sess = await this.sessionFrom(request, store, now);
+    if (!sess) return fail("auth", 401);
+    const mode = url.searchParams.get("mode");
+    if (mode !== "chat" && mode !== "interview") return fail("mode", 400);
+
+    let interviewId: string | undefined;
+    if (mode === "chat") {
+      if (sess.human.status !== "probation" && sess.human.status !== "proven") return fail("status", 403);
+    } else {
+      if (sess.human.status === "disputed") {
+        if (sess.freshUntil <= now) return fail("fresh_required", 403);
+      } else if (sess.human.status !== "applicant") {
+        return fail("status", 403);
+      }
+      const requested = url.searchParams.get("id");
+      let iv = requested ? store.getInterview(requested) : store.latestActiveInterview(sess.human.id);
+      if (!iv) iv = store.latestActiveInterview(sess.human.id);
+      if (!iv || iv.human_id !== sess.human.id || iv.status !== "active") return fail("interview", 404);
+      interviewId = iv.id;
+    }
+
+    const pair = new WebSocketPair();
+    const client = pair[0];
+    const server = pair[1];
+    this.ctx.acceptWebSocket(server);
+    const att: WsAttachment = {
+      wsId: randomId(),
+      humanId: sess.human.id,
+      tokenHash: sess.tokenHash,
+      mode,
+      room: "lounge",
+      interviewId,
+    };
+    server.serializeAttachment(att);
+
+    const prior = this.ctx.getWebSockets();
+    for (const ws of prior) {
+      if (ws === server) continue;
+      const other = ws.deserializeAttachment() as WsAttachment | null;
+      if (other && other.humanId === att.humanId && other.mode === mode) {
+        if (mode === "chat") {
+          safeSend(ws, { type: "error", code: "replaced" });
+          closeWs(ws, 4000, "replaced");
+        } else {
+          closeWs(ws, 4000, "replaced");
+        }
+      }
+    }
+
+    if (mode === "chat") {
+      safeSend(server, {
+        type: "ready",
+        mode: "chat",
+        room: "lounge",
+        you: {
+          id: sess.human.id,
+          name: sess.human.name,
+          status: sess.human.status,
+          standing: store.balance(sess.human.id),
+          freshUntil: sess.freshUntil,
+          fresh: sess.freshUntil > now,
+        },
+        messages: store.history("lounge"),
+      });
+    } else {
+      const iv = store.getInterview(interviewId!)!;
+      const progress = store.interviewProgress(iv);
+      if (progress.stage === "asking") {
+        if (progress.questionStartedAt === 0) {
+          progress.questionStartedAt = now;
+          store.saveProgress(iv.id, progress);
+        }
+        const questions = JSON.parse(iv.questions) as string[];
+        safeSend(server, {
+          type: "question",
+          index: progress.qIndex,
+          total: 3,
+          question: questions[progress.qIndex],
+          startedAt: progress.questionStartedAt,
+          deadlineAt: progress.questionStartedAt + 45000,
+        });
+        await this.schedule(store, now);
+      } else if (progress.stage === "scoring") {
+        safeSend(server, { type: "scoring" });
+        for (let i = 0; i < 3; i++) safeSend(server, { type: "prover", index: i, state: "pending" });
+        await this.scoreAndFinish(server, att, iv, progress, now);
+        this.flushKicks(store);
+      } else {
+        safeSend(server, { type: "done", admitted: false, reason: "closed", busy: false });
+        closeWs(server, 4001, "closed");
+      }
+    }
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (typeof message !== "string") return;
+    let msg: any;
+    try {
+      msg = JSON.parse(message);
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== "object") return;
+    const att = ws.deserializeAttachment() as WsAttachment | null;
+    if (!att) return;
+    const store = await this.store();
+    const now = Date.now();
+    if (msg.type === "ping") {
+      safeSend(ws, { type: "pong" });
+      return;
+    }
+    if (att.mode === "chat") await this.handleChatMessage(ws, att, msg, store, now);
+    else await this.handleInterviewMessage(ws, att, msg, store, now);
+    this.flushKicks(store);
+    await this.schedule(store, Date.now());
+  }
+
+  async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
+    const att = ws.deserializeAttachment() as WsAttachment | null;
+    if (att) {
+      const store = await this.store();
+      store.deleteChatDraft(att.wsId);
+    }
+    try {
+      ws.close(code, reason);
+    } catch {
+      // ignore
+    }
+  }
+
+  async webSocketError(ws: WebSocket): Promise<void> {
+    const att = ws.deserializeAttachment() as WsAttachment | null;
+    if (att) {
+      const store = await this.store();
+      store.deleteChatDraft(att.wsId);
+    }
+    try {
+      ws.close(1011, "error");
+    } catch {
+      // ignore
+    }
+  }
+
+  private freshSession(store: Store, att: WsAttachment, now: number): { human: Human; freshUntil: number } | null {
+    const s = store.getSession(att.tokenHash, now);
+    if (!s) return null;
+    return { human: s.human, freshUntil: s.freshUntil };
+  }
+
+  private async handleChatMessage(ws: WebSocket, att: WsAttachment, msg: any, store: Store, now: number): Promise<void> {
+    const sess = this.freshSession(store, att, now);
+    if (!sess || (sess.human.status !== "probation" && sess.human.status !== "proven")) {
+      safeSend(ws, { type: "error", code: "auth" });
+      closeWs(ws, 4001, "auth");
+      return;
+    }
+    const requireFresh = (): boolean => {
+      if (sess.freshUntil <= now) {
+        safeSend(ws, { type: "error", code: "fresh_required" });
+        return false;
+      }
+      return true;
+    };
+
+    if (msg.type === "join") {
+      const room = typeof msg.room === "string" ? msg.room : "";
+      if (!/^[a-z0-9-]{1,32}$/.test(room)) {
+        safeSend(ws, { type: "error", code: "room" });
+        return;
+      }
+      if (room !== "lounge") {
+        const humans = new Set<string>();
+        for (const otherWs of this.ctx.getWebSockets()) {
+          const other = otherWs.deserializeAttachment() as WsAttachment | null;
+          if (other && other.mode === "chat" && other.room === room) humans.add(other.humanId);
+        }
+        if (!humans.has(att.humanId) && humans.size >= 50) {
+          safeSend(ws, { type: "error", code: "room_full" });
+          return;
+        }
+      }
+      store.deleteChatDraft(att.wsId);
+      att.room = room;
+      ws.serializeAttachment(att);
+      safeSend(ws, { type: "joined", room, messages: store.history(room) });
+      return;
+    }
+
+    if (msg.type === "edit") {
+      if (!requireFresh()) return;
+      const at = msg.at;
+      const del = msg.del;
+      const ins = msg.ins;
+      if (!Number.isInteger(at) || !Number.isInteger(del) || typeof ins !== "string" || at < 0 || del < 0 || ins.length > 40) {
+        safeSend(ws, { type: "error", code: typeof ins === "string" && ins.length > 40 ? "paste" : "edit" });
+        return;
+      }
+      const draft = store.getChatDraft(att.wsId);
+      const base = draft.room === att.room ? draft.text : "";
+      const edits = draft.room === att.room ? draft.edits : [];
+      const next = store.applyDraftEdit(base, at, del, ins);
+      if (next === null) {
+        safeSend(ws, { type: "error", code: "edit" });
+        return;
+      }
+      edits.push({ t: now, at, del, ins });
+      store.saveChatDraft(att.wsId, att.humanId, att.room, next, edits, now);
+      return;
+    }
+
+    if (msg.type === "send") {
+      if (!requireFresh()) return;
+      const text = msg.text;
+      if (typeof text !== "string") {
+        safeSend(ws, { type: "error", code: "length" });
+        return;
+      }
+      const draft = store.getChatDraft(att.wsId);
+      if (draft.room !== att.room) {
+        safeSend(ws, { type: "error", code: "edit" });
+        return;
+      }
+      const started = draft.edits[0]?.t ?? now;
+      if (!typingFloor(draft.edits, text, started, now, "chat")) {
+        safeSend(ws, { type: "error", code: "typing" });
+        return;
+      }
+      const res = store.addMessage(att.humanId, att.room, text, now);
+      if (!res.ok) {
+        safeSend(ws, { type: "error", code: res.reason });
+        return;
+      }
+      store.deleteChatDraft(att.wsId);
+      const frame = { type: "message", message: res.message };
+      for (const otherWs of this.ctx.getWebSockets()) {
+        const other = otherWs.deserializeAttachment() as WsAttachment | null;
+        if (other && other.mode === "chat" && other.room === res.message.room) safeSend(otherWs, frame);
+      }
+      return;
+    }
+    safeSend(ws, { type: "error", code: "unknown" });
+  }
+
+  private async failInterviewSocket(ws: WebSocket, store: Store, att: WsAttachment, iv: any, reason: string, busy: boolean, now: number): Promise<void> {
+    store.failInterview(iv, reason, now);
+    store.kicked.delete(att.humanId);
+    safeSend(ws, { type: "done", admitted: false, reason, busy });
+    closeWs(ws, 4001, reason);
+  }
+
+  private async handleInterviewMessage(ws: WebSocket, att: WsAttachment, msg: any, store: Store, now: number): Promise<void> {
+    const iv = store.getInterview(att.interviewId ?? "");
+    if (!iv || iv.human_id !== att.humanId || iv.status !== "active") {
+      safeSend(ws, { type: "error", code: "auth" });
+      closeWs(ws, 4002, "auth");
+      return;
+    }
+    const progress = store.interviewProgress(iv);
+    if (progress.stage !== "asking") {
+      safeSend(ws, { type: "error", code: "not_asking" });
+      return;
+    }
+    if (progress.questionStartedAt > 0 && now > progress.questionStartedAt + 45000) {
+      await this.failInterviewSocket(ws, store, att, iv, "timeout", false, now);
+      return;
+    }
+    if (msg.type === "edit") {
+      const at = msg.at;
+      const del = msg.del;
+      const ins = msg.ins;
+      if (!Number.isInteger(at) || !Number.isInteger(del) || typeof ins !== "string" || at < 0 || del < 0) {
+        safeSend(ws, { type: "error", code: "edit" });
+        return;
+      }
+      if (ins.length > 20) {
+        safeSend(ws, { type: "error", code: "paste" });
+        return;
+      }
+      const next = applyEdit(progress.draft, at, del, ins);
+      if (next === null || next.length > 280) {
+        safeSend(ws, { type: "error", code: next === null ? "edit" : "length" });
+        return;
+      }
+      progress.draft = next;
+      progress.edits.push({ t: now, at, del, ins });
+      store.saveProgress(iv.id, progress);
+      return;
+    }
+    if (msg.type === "final") {
+      const text = msg.text;
+      if (typeof text !== "string") {
+        safeSend(ws, { type: "error", code: "typing" });
+        return;
+      }
+      const started = progress.questionStartedAt;
+      const ok = rebuild(progress.edits) === text &&
+        typingFloor(progress.edits, text, started, now, "interview");
+      if (!ok) {
+        await this.failInterviewSocket(ws, store, att, iv, "typing", false, now);
+        return;
+      }
+      progress.answers.push({
+        text,
+        startedAt: started,
+        finishedAt: now,
+        edits: progress.edits.slice(),
+      });
+      if (progress.qIndex < 2) {
+        progress.qIndex += 1;
+        progress.questionStartedAt = now;
+        progress.draft = "";
+        progress.edits = [];
+        store.saveProgress(iv.id, progress);
+        const questions = JSON.parse(iv.questions) as string[];
+        safeSend(ws, {
+          type: "question",
+          index: progress.qIndex,
+          total: 3,
+          question: questions[progress.qIndex],
+          startedAt: now,
+          deadlineAt: now + 45000,
+        });
+        await this.schedule(store, now);
+        return;
+      }
+      progress.stage = "scoring";
+      store.saveProgress(iv.id, progress);
+      safeSend(ws, { type: "scoring" });
+      for (let i = 0; i < 3; i++) safeSend(ws, { type: "prover", index: i, state: "pending" });
+      await this.scoreAndFinish(ws, att, iv, progress, now);
+      return;
+    }
+    safeSend(ws, { type: "error", code: "unknown" });
+  }
+
+  private async scoreAndFinish(
+    ws: WebSocket,
+    att: WsAttachment,
+    iv: any,
+    progress: any,
+    now: number,
+  ): Promise<void> {
+    // Mark done before awaiting provers so a reconnect cannot score twice.
+    const captured = JSON.parse(JSON.stringify(progress));
+    captured.stage = "done";
+    const store = await this.store();
+    store.saveProgress(iv.id, captured);
+    const questions = JSON.parse(iv.questions) as string[];
+    const signal = serverProcessSignal(captured.answers);
+    const input = {
+      questions,
+      answers: captured.answers.map((a: any) => a.text as string),
+      timing: captured.answers.map((a: any) => ({
+        edits: a.edits.length,
+        durationMs: a.finishedAt - a.startedAt,
+      })),
+      process: {
+        score: signal.score.score,
+        verdict: signal.score.verdict,
+        reasons: signal.score.reasons,
+      },
+    };
+    const outcome = await runProvers(this.env.PROVER_URL, input, {
+      onResult: (index, r) => {
+        safeSend(ws, { type: "prover", index, state: r.ok && r.pass ? "green" : "red" });
+      },
+    });
+    const finishedAt = Date.now();
+    const typingPassed = true;
+    const admitted = outcome.admitted && typingPassed;
+    if (admitted) {
+      if (iv.code_hash.startsWith("dispute:")) {
+        const disputeId = iv.code_hash.slice("dispute:".length);
+        const resolved = store.resolveDispute(disputeId, true, finishedAt);
+        if (!resolved) {
+          await this.failInterviewSocket(ws, store, att, iv, "score", false, finishedAt);
+          return;
+        }
+        store.acceptInterview(iv.id, "admitted");
+        const human = store.human(att.humanId);
+        safeSend(ws, { type: "done", admitted: true, status: human?.status ?? "proven", cleared: true });
+        closeWs(ws, 1000, "done");
+        this.storeKickRemove(store, att.humanId);
+      } else {
+        store.acceptInterview(iv.id, "admitted");
+        const scripted = captured.answers.some((a: any) => looksScripted(a.edits));
+        const human = store.admitApplicant(att.humanId, finishedAt, scripted);
+        safeSend(ws, { type: "done", admitted: true, status: human.status, cleared: false });
+        closeWs(ws, 1000, "done");
+        this.storeKickRemove(store, att.humanId);
+      }
+      await this.schedule(store, finishedAt);
+      return;
+    }
+    const busy = outcome.busy;
+    const reason = busy ? "busy" : "score";
+    store.failInterview(iv, reason, finishedAt);
+    store.kicked.delete(att.humanId);
+    safeSend(ws, { type: "done", admitted: false, reason, busy });
+    closeWs(ws, 4001, reason);
+  }
+
+  private storeKickRemove(store: Store, humanId: string): void {
+    store.kicked.delete(humanId);
+  }
+}
+
+function harden(res: Response): Response {
+  const headers = new Headers(res.headers);
+  headers.set("x-content-type-options", "nosniff");
+  headers.set("x-frame-options", "DENY");
+  headers.set("referrer-policy", "strict-origin-when-cross-origin");
+  headers.set("permissions-policy", "camera=(), microphone=(), geolocation=(), payment=()");
+  headers.set("strict-transport-security", "max-age=31536000; includeSubDomains");
+  headers.set("content-security-policy", [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    "font-src 'self'",
+    "connect-src 'self' ws: wss:",
+    "manifest-src 'self'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join("; "));
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
+function apexRedirect(url: URL, env: Env): Response {
+  let target: URL;
+  try {
+    target = new URL(env.ORIGIN || "https://humanchat.fyi");
+  } catch {
+    target = new URL("https://humanchat.fyi");
+  }
+  target.pathname = url.pathname;
+  target.search = url.search;
+  return new Response(null, { status: 308, headers: { location: target.toString() } });
+}
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    const apexHost = (() => {
+      try { return new URL(env.ORIGIN || "https://humanchat.fyi").hostname; } catch { return "humanchat.fyi"; }
+    })();
+    if (url.hostname === "www." + apexHost || url.hostname === "www.humanchat.fyi") {
+      return harden(apexRedirect(url, env));
+    }
+    const path = url.pathname;
+    if (path === "/.well-known/apple-app-site-association") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return new Response("Method Not Allowed", { status: 405 });
+      }
+      const headers = {
+        "content-type": "application/json",
+        "cache-control": "public, max-age=3600",
+      };
+      const body = request.method === "HEAD" ? null : APPLE_APP_SITE_ASSOCIATION;
+      return harden(new Response(body, { status: 200, headers }));
+    }
+    if (path.startsWith("/api/") || path === "/ws" || path === "/forks.json" || path === "/.well-known/humanchat-keys.json") {
+      const id = env.LEDGER.idFromName("main");
+      return env.LEDGER.get(id).fetch(request);
+    }
+    if (path === "/" || path === "/login" || path === "/interview" || path === "/dispute" || path === "/chat" || path === "/doors" || path.startsWith("/v/")) {
+      if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method Not Allowed", { status: 405 });
+      const indexUrl = new URL("/index.html", url);
+      return harden(await env.ASSETS.fetch(new Request(indexUrl.toString(), {
+        method: request.method,
+        headers: request.headers,
+      })));
+    }
+    return harden(await env.ASSETS.fetch(request));
+  },
+};

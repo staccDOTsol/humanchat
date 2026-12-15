@@ -1,0 +1,6 @@
+build/
+dist/
+.signing/
+*.iml
+.idea/
+local.properties

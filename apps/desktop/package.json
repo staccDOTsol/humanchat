@@ -1,0 +1,33 @@
+{
+  "name": "humanchat-desktop",
+  "productName": "humanchat",
+  "version": "1.0.0",
+  "private": true,
+  "description": "humanchat for desktop. Humans chat with humans. Every human here was vouched for.",
+  "author": {
+    "name": "humanchat",
+    "email": "hello@humanchat.fyi"
+  },
+  "license": "Apache-2.0",
+  "main": "src/main/index.js",
+  "homepage": "https://humanchat.fyi",
+  "desktopName": "humanchat.desktop",
+  "scripts": {
+    "start": "electron .",
+    "icons": "node scripts/generate-icons.js",
+    "test": "node --test test/unit.test.js",
+    "test:e2e": "node test/e2e/run.js",
+    "pack": "electron-builder --dir",
+    "dist:mac": "electron-builder --mac --arm64 --x64",
+    "dist:win": "electron-builder --win --x64 --arm64",
+    "dist:linux": "electron-builder --linux --x64 --arm64",
+    "dist": "npm run dist:mac && npm run dist:win && npm run dist:linux"
+  },
+  "devDependencies": {
+    "@resvg/resvg-js": "2.6.2",
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0",
+    "playwright-core": "1.66.0",
+    "png-to-ico": "3.0.2"
+  }
+}

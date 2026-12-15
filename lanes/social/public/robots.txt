@@ -1,0 +1,8 @@
+User-agent: *
+Allow: /$
+Disallow: /v/
+Disallow: /api/
+Disallow: /chat
+Disallow: /interview
+Disallow: /dispute
+Disallow: /login

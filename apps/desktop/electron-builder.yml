@@ -1,0 +1,108 @@
+appId: fyi.humanchat.desktop
+productName: humanchat
+copyright: Copyright © 2026 humanchat
+executableName: humanchat
+protocols:
+  - name: humanchat
+    schemes:
+      - humanchat
+directories:
+  output: release
+  buildResources: build
+files:
+  - src/**/*
+  - package.json
+  - "!**/*.map"
+asar: true
+npmRebuild: false
+electronLanguages:
+  - en-US
+artifactName: ${productName}-${version}-${os}-${arch}.${ext}
+
+mac:
+  category: public.app-category.social-networking
+  icon: build/icon.icns
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.inherit.plist
+  darkModeSupport: true
+  minimumSystemVersion: "11.0"
+  notarize: false
+  target:
+    - target: dmg
+    - target: zip
+  extendInfo:
+    LSApplicationCategoryType: public.app-category.social-networking
+    NSHumanReadableCopyright: Copyright © 2026 humanchat
+
+dmg:
+  title: humanchat ${version}
+  icon: build/icon.icns
+  iconSize: 128
+  iconTextSize: 14
+  background: build/dmg-background.png
+  window:
+    width: 660
+    height: 422
+  contents:
+    - x: 170
+      y: 214
+      type: file
+    - x: 490
+      y: 214
+      type: link
+      path: /Applications
+
+win:
+  icon: build/icon.ico
+  requestedExecutionLevel: asInvoker
+  target:
+    - target: nsis
+    - target: zip
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  shortcutName: humanchat
+  uninstallDisplayName: humanchat
+  deleteAppDataOnUninstall: false
+  artifactName: ${productName}-${version}-${os}-${arch}-setup.${ext}
+
+linux:
+  icon: build/icons
+  category: Network
+  executableName: humanchat
+  maintainer: humanchat <hello@humanchat.fyi>
+  vendor: humanchat
+  synopsis: Humans chat with humans.
+  description: Humans chat with humans. Every human here was vouched for.
+  syncDesktopName: true
+  desktop:
+    entry:
+      Name: humanchat
+      Comment: Humans chat with humans. Every human here was vouched for.
+      Categories: Network;Chat;InstantMessaging;
+      StartupWMClass: humanchat
+  target:
+    - target: AppImage
+    - target: deb
+
+appImage:
+  artifactName: ${productName}-${version}-${os}-${arch}.${ext}
+
+deb:
+  artifactName: ${productName}-${version}-${os}-${arch}.${ext}
+  depends:
+    - libgtk-3-0
+    - libnotify4
+    - libnss3
+    - libxss1
+    - libxtst6
+    - xdg-utils
+    - libatspi2.0-0
+    - libuuid1
+    - libsecret-1-0

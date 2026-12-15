@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630">
+  <defs>
+    <radialGradient id="a" cx="20%" cy="10%" r="80%"><stop offset="0" stop-color="#173a2b"/><stop offset="1" stop-color="#07100c"/></radialGradient>
+    <radialGradient id="b" cx="90%" cy="95%" r="60%"><stop offset="0" stop-color="#3a2d15" stop-opacity=".8"/><stop offset="1" stop-color="#07100c" stop-opacity="0"/></radialGradient>
+  </defs>
+  <rect width="1200" height="630" fill="url(#a)"/>
+  <rect width="1200" height="630" fill="url(#b)"/>
+  <rect x="72" y="72" width="76" height="76" rx="22" fill="#8ef0b0"/>
+  <path d="M90 101c0-6 4.8-10.8 10.8-10.8h10.4c6 0 10.8 4.8 10.8 10.8s-4.8 10.8-10.8 10.8h-8.6l-7.8 6.4c-1.5 1.2-3.8.3-3.8-1.7L90 101Z" fill="#07100c"/>
+  <text x="170" y="124" fill="#eef4ef" font-family="ui-sans-serif, system-ui, sans-serif" font-size="42" font-weight="700" letter-spacing="-1">humanchat</text>
+  <text x="72" y="300" fill="#eef4ef" font-family="Georgia, 'Times New Roman', serif" font-size="82" font-weight="700" letter-spacing="-2">Humans chat</text>
+  <text x="72" y="392" fill="#8ef0b0" font-family="Georgia, 'Times New Roman', serif" font-size="82" font-weight="700" letter-spacing="-2">with humans.</text>
+  <text x="76" y="484" fill="#9fb3a8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="32">A vouch puts standing on the line.</text>
+  <circle cx="1010" cy="315" r="155" fill="none" stroke="#8ef0b0" stroke-opacity=".28" stroke-width="2"/>
+  <circle cx="1010" cy="315" r="105" fill="#8ef0b0" fill-opacity=".1" stroke="#8ef0b0" stroke-opacity=".45" stroke-width="2"/>
+  <circle cx="1010" cy="315" r="48" fill="#8ef0b0"/>
+  <circle cx="1088" cy="226" r="15" fill="#f0d8a8"/>
+  <circle cx="931" cy="415" r="11" fill="#8ef0b0"/>
+</svg>

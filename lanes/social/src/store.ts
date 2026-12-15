@@ -1,0 +1,1036 @@
+import { SCHEMA, type SqlDb } from "./db";
+import {
+  authorRankStats, rankFeed, vouchDegrees,
+  type AuthorRankStats, type LedgerEntry, type RankingHuman,
+} from "./feed";
+import { forkCommitment } from "./tickets";
+import {
+  applyEdit, ctEqual, makeQuestions, nextUtcMidnight, randomId, utcDay,
+  type EditEvent,
+} from "./typing";
+
+const DAY_MS = 86400000;
+const CODE_TTL_MS = DAY_MS;
+const HOUR_MS = 3600000;
+
+export interface StoreConfig {
+  disputeSeconds: number;
+  founderCodeHash: string;
+  presaleCap?: number;
+  founderStanding?: number;
+  standingPerDay?: number;
+  standingCap?: number;
+  vouchStake?: number;
+  vouchLockDays?: number;
+  forkSecret?: string;
+}
+
+export interface Human {
+  id: string;
+  name: string;
+  name_edited: number;
+  status: string;
+  prev_status: string | null;
+  voucher_id: string | null;
+  join_code_hash: string;
+  voucher_code_hash: string | null;
+  ip_prefix: string;
+  admitted_at: number | null;
+  proven_at: number | null;
+  created_at: number;
+  frozen: number;
+  slashes: number;
+  granted: number;
+}
+
+export interface Interview {
+  id: string;
+  human_id: string;
+  code_hash: string;
+  ip_key: string;
+  ip_prefix: string;
+  questions: string;
+  seed: string;
+  created_at: number;
+  status: string;
+  progress: string;
+  result: string | null;
+}
+
+export interface InterviewProgress {
+  stage: "asking" | "scoring" | "done";
+  qIndex: number;
+  questionStartedAt: number;
+  draft: string;
+  edits: EditEvent[];
+  answers: { text: string; startedAt: number; finishedAt: number; edits: EditEvent[] }[];
+}
+
+export interface Credential {
+  id: string;
+  human_id: string;
+  public_key: string;
+  counter: number;
+  created_at: number;
+}
+
+export interface FeedReply {
+  id: number;
+  author: string;
+  name: string;
+  text: string;
+  at: number;
+}
+
+export interface FeedPost {
+  id: number;
+  author: string;
+  name: string;
+  text: string;
+  at: number;
+  degree: number | null;
+  replies: FeedReply[];
+}
+
+export class StoreError extends Error {
+  code: string;
+  constructor(code: string) {
+    super(code);
+    this.code = code;
+  }
+}
+
+export class Store {
+  db: SqlDb;
+  cfg: Required<StoreConfig>;
+  kicked = new Set<string>();
+  cap: number;
+
+  constructor(db: SqlDb, cfg: StoreConfig) {
+    this.db = db;
+    this.cfg = {
+      disputeSeconds: cfg.disputeSeconds,
+      founderCodeHash: cfg.founderCodeHash,
+      presaleCap: cfg.presaleCap ?? 100,
+      founderStanding: cfg.founderStanding ?? 1000,
+      standingPerDay: cfg.standingPerDay ?? 3,
+      standingCap: cfg.standingCap ?? 100,
+      vouchStake: cfg.vouchStake ?? 25,
+      vouchLockDays: cfg.vouchLockDays ?? 14,
+      forkSecret: cfg.forkSecret ?? "",
+    };
+    this.cap = this.cfg.presaleCap;
+    db.execScript(SCHEMA);
+  }
+
+  drainKicked(): string[] {
+    const out = [...this.kicked];
+    this.kicked.clear();
+    return out;
+  }
+
+  // ---- basics ----
+  human(id: string): Human | null {
+    return this.db.all<Human>("SELECT * FROM humans WHERE id = ?", id)[0] ?? null;
+  }
+
+  balance(humanId: string): number {
+    return Number(this.db.all<{ b: number }>("SELECT COALESCE(SUM(delta), 0) AS b FROM ledger WHERE human_id = ?", humanId)[0]?.b ?? 0);
+  }
+
+  credit(humanId: string, delta: number, kind: string, ref: string | null, now: number): void {
+    if (delta <= 0) return;
+    this.db.run("INSERT INTO ledger(human_id, delta, kind, ref, created_at) VALUES (?, ?, ?, ?, ?)", humanId, delta, kind, ref, now);
+  }
+
+  debit(humanId: string, amount: number, kind: string, ref: string | null, now: number): number {
+    if (amount <= 0) return 0;
+    const actual = Math.min(this.balance(humanId), amount);
+    if (actual <= 0) return 0;
+    this.db.run("INSERT INTO ledger(human_id, delta, kind, ref, created_at) VALUES (?, ?, ?, ?, ?)", humanId, -actual, kind, ref, now);
+    return actual;
+  }
+
+  // ---- vouch codes and stake ----
+  unlockExpired(now: number): void {
+    const unused = this.db.all<{ code_hash: string; voucher_id: string }>(
+      "SELECT code_hash, voucher_id FROM vouch_codes WHERE lock_state = 'locked' AND used_at IS NULL AND expires_at <= ?",
+      now,
+    );
+    for (const r of unused) {
+      this.db.tx(() => {
+        const n = this.db.run("UPDATE vouch_codes SET lock_state = 'released' WHERE code_hash = ? AND lock_state = 'locked'", r.code_hash);
+        if (n === 1) this.credit(r.voucher_id, this.cfg.vouchStake, "vouch_expire", r.code_hash, now);
+      });
+    }
+    const lockMs = this.cfg.vouchLockDays * DAY_MS;
+    const matured = this.db.all<{ code_hash: string; voucher_id: string }>(
+      `SELECT vc.code_hash, vc.voucher_id FROM vouch_codes vc
+       JOIN humans h ON h.id = vc.used_by
+       WHERE vc.lock_state = 'locked' AND vc.used_at IS NOT NULL
+         AND h.admitted_at IS NOT NULL AND h.admitted_at + ? <= ? AND h.status != 'removed'`,
+      lockMs, now,
+    );
+    for (const r of matured) {
+      this.db.tx(() => {
+        const n = this.db.run("UPDATE vouch_codes SET lock_state = 'released' WHERE code_hash = ? AND lock_state = 'locked'", r.code_hash);
+        if (n === 1) this.credit(r.voucher_id, this.cfg.vouchStake, "vouch_unlock", r.code_hash, now);
+      });
+    }
+  }
+
+  validateCodeHash(codeHash: string, now: number): { kind: "founder" } | { kind: "vouch"; voucherId: string } | null {
+    if (this.cfg.founderCodeHash && ctEqual(codeHash, this.cfg.founderCodeHash)) {
+      const used = this.db.all<{ v: string }>("SELECT v FROM meta WHERE k = 'founder_used'")[0]?.v === "1";
+      if (!used) return { kind: "founder" };
+    }
+    const row = this.db.all<{ voucher_id: string; lock_state: string; used_at: number | null; expires_at: number }>(
+      "SELECT voucher_id, lock_state, used_at, expires_at FROM vouch_codes WHERE code_hash = ?",
+      codeHash,
+    )[0];
+    if (!row || row.used_at !== null || row.lock_state !== "locked" || row.expires_at <= now) return null;
+    const voucher = this.human(row.voucher_id);
+    if (!voucher || voucher.status !== "proven" || voucher.frozen) return null;
+    return { kind: "vouch", voucherId: row.voucher_id };
+  }
+
+  createVouch(voucherId: string, codeHash: string, now: number): { ok: true; expiresAt: number } | { ok: false; error: string } {
+    this.unlockExpired(now);
+    const h = this.human(voucherId);
+    if (!h || h.status !== "proven") return { ok: false, error: "proven_only" };
+    if (h.frozen) return { ok: false, error: "frozen" };
+    if (this.balance(voucherId) < this.cfg.vouchStake) return { ok: false, error: "standing" };
+    const live = this.db.all(
+      "SELECT code_hash FROM vouch_codes WHERE voucher_id = ? AND lock_state = 'locked' AND used_at IS NULL AND expires_at > ?",
+      voucherId, now,
+    )[0];
+    if (live) return { ok: false, error: "live_code" };
+    const expiresAt = now + CODE_TTL_MS;
+    this.db.tx(() => {
+      this.db.run(
+        "INSERT INTO vouch_codes(code_hash, voucher_id, created_at, expires_at, lock_state) VALUES (?, ?, ?, ?, 'locked')",
+        codeHash, voucherId, now, expiresAt,
+      );
+      this.db.run("INSERT INTO ledger(human_id, delta, kind, ref, created_at) VALUES (?, ?, 'vouch_lock', ?, ?)", voucherId, -this.cfg.vouchStake, codeHash, now);
+    });
+    return { ok: true, expiresAt };
+  }
+
+  private cancelUnusedCodes(voucherId: string, now: number): void {
+    const rows = this.db.all<{ code_hash: string }>(
+      "SELECT code_hash FROM vouch_codes WHERE voucher_id = ? AND lock_state = 'locked' AND used_at IS NULL",
+      voucherId,
+    );
+    for (const r of rows) {
+      const n = this.db.run("UPDATE vouch_codes SET lock_state = 'released' WHERE code_hash = ? AND lock_state = 'locked'", r.code_hash);
+      if (n === 1) this.credit(voucherId, this.cfg.vouchStake, "vouch_cancel", r.code_hash, now);
+    }
+  }
+
+  // ---- disputes, removal, subtree rules ----
+  openDispute(targetId: string, flaggerId: string | null, reason: string, now: number): string | null {
+    const h = this.human(targetId);
+    if (!h || (h.status !== "probation" && h.status !== "proven")) return null;
+    const existing = this.db.all("SELECT id FROM disputes WHERE target_id = ? AND status = 'open'", targetId)[0];
+    if (existing) return null;
+    const id = randomId();
+    this.db.tx(() => {
+      this.db.run(
+        "INSERT INTO disputes(id, target_id, flagger_id, reason, opened_at, deadline_at) VALUES (?, ?, ?, ?, ?, ?)",
+        id, targetId, flaggerId, reason, now, now + this.cfg.disputeSeconds * 1000,
+      );
+      this.db.run("UPDATE humans SET status = 'disputed', prev_status = ? WHERE id = ?", h.status, targetId);
+      this.db.run("UPDATE sessions SET fresh_until = 0 WHERE human_id = ?", targetId);
+    });
+    this.kicked.add(targetId);
+    return id;
+  }
+
+  openDisputeFor(humanId: string): { id: string; deadline_at: number } | null {
+    return this.db.all<{ id: string; deadline_at: number }>(
+      "SELECT id, deadline_at FROM disputes WHERE target_id = ? AND status = 'open' ORDER BY opened_at DESC LIMIT 1",
+      humanId,
+    )[0] ?? null;
+  }
+
+  flagHuman(flaggerId: string, targetId: string, now: number): { ok: true; disputeId: string } | { ok: false; error: string } {
+    const flagger = this.human(flaggerId);
+    const target = this.human(targetId);
+    if (!flagger || flagger.status !== "proven") return { ok: false, error: "proven_only" };
+    if (!target) return { ok: false, error: "not_found" };
+    if (target.status !== "probation" && target.status !== "proven") return { ok: false, error: "not_allowed" };
+    if (target.id === flaggerId) return { ok: false, error: "self" };
+    const recent = Number(this.db.all<{ c: number }>(
+      "SELECT COUNT(*) AS c FROM disputes WHERE flagger_id = ? AND opened_at > ?", flaggerId, now - DAY_MS,
+    )[0]?.c ?? 0);
+    if (recent >= 3) return { ok: false, error: "limit" };
+    const disputeId = this.openDispute(targetId, flaggerId, "flag", now);
+    if (!disputeId) return { ok: false, error: "open_dispute" };
+    return { ok: true, disputeId };
+  }
+
+  private subtreeIds(rootId: string): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    let frontier = [rootId];
+    while (frontier.length) {
+      const next: string[] = [];
+      for (const id of frontier) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        out.push(id);
+        const kids = this.db.all<{ id: string }>("SELECT id FROM humans WHERE voucher_id = ?", id);
+        for (const k of kids) if (!seen.has(k.id)) next.push(k.id);
+      }
+      frontier = next;
+    }
+    return out;
+  }
+
+  private freezeVoucher(voucherId: string, now: number): void {
+    const v = this.human(voucherId);
+    if (!v || v.frozen) return;
+    this.db.run("UPDATE humans SET frozen = 1 WHERE id = ?", voucherId);
+    this.cancelUnusedCodes(voucherId, now);
+    const newcomers = this.db.all<{ id: string }>("SELECT id FROM humans WHERE voucher_id = ? AND status = 'probation'", voucherId);
+    for (const n of newcomers) this.openDispute(n.id, null, "voucher_frozen", now);
+  }
+
+  removeHuman(humanId: string, now: number): void {
+    const h = this.human(humanId);
+    if (!h || h.status === "removed") return;
+    this.db.tx(() => {
+      this.db.run("UPDATE humans SET status = 'removed', prev_status = NULL WHERE id = ?", humanId);
+      this.db.run("DELETE FROM sessions WHERE human_id = ?", humanId);
+      this.db.run("DELETE FROM chat_drafts WHERE human_id = ?", humanId);
+
+      const fork = this.db.all<{ commitment: string; status: string }>("SELECT commitment, status FROM forks WHERE human_id = ?", humanId)[0];
+      if (fork && fork.status !== "delisted") {
+        this.db.run("UPDATE forks SET status = 'delisted' WHERE human_id = ?", humanId);
+        this.db.run(
+          "INSERT INTO outbox(kind, human_id, payload, status, created_at) VALUES ('fork_settlement', ?, ?, 'pending', ?)",
+          humanId, JSON.stringify({ commitment: fork.commitment, action: "delisted" }), now,
+        );
+      }
+
+      if (h.voucher_id && h.voucher_code_hash) {
+        const voucher = this.human(h.voucher_id);
+        const code = this.db.all<{ lock_state: string }>("SELECT lock_state FROM vouch_codes WHERE code_hash = ?", h.voucher_code_hash)[0];
+        if (code && code.lock_state === "locked") {
+          this.db.run("UPDATE vouch_codes SET lock_state = 'consumed' WHERE code_hash = ?", h.voucher_code_hash);
+        } else if (code && code.lock_state === "released") {
+          this.debit(h.voucher_id, this.cfg.vouchStake, "vouch_slash", humanId, now);
+        }
+        if (voucher) {
+          const nextSlashes = voucher.slashes + 1;
+          this.db.run("UPDATE humans SET slashes = ? WHERE id = ?", nextSlashes, voucher.id);
+          if (voucher.voucher_id) this.debit(voucher.voucher_id, 10, "chain_slash", voucher.id, now);
+          if (nextSlashes >= 2) this.freezeVoucher(voucher.id, now);
+        }
+      }
+      this.cancelUnusedCodes(humanId, now);
+
+      const descendants = this.subtreeIds(humanId).filter((id) => id !== humanId);
+      for (const id of descendants) {
+        const d = this.human(id);
+        if (d && d.status === "probation") this.openDispute(id, null, "subtree", now);
+      }
+
+      let ancestorId = h.voucher_id;
+      const visited = new Set<string>();
+      while (ancestorId && !visited.has(ancestorId)) {
+        visited.add(ancestorId);
+        const anc = this.human(ancestorId);
+        if (anc && anc.status !== "removed") {
+          const sub = this.subtreeIds(ancestorId);
+          let removals = 0;
+          for (const id of sub) {
+            const row = this.human(id);
+            if (row && row.status === "removed") removals++;
+          }
+          if (removals >= 3) this.freezeVoucher(ancestorId, now);
+        }
+        ancestorId = anc ? anc.voucher_id : null;
+      }
+    });
+    this.kicked.add(humanId);
+  }
+
+  resolveDispute(disputeId: string, passed: boolean, now: number): { targetId: string; passed: boolean } | null {
+    const d = this.db.all<{ id: string; target_id: string; flagger_id: string | null; status: string }>(
+      "SELECT id, target_id, flagger_id, status FROM disputes WHERE id = ?", disputeId,
+    )[0];
+    if (!d || d.status !== "open") return null;
+    if (passed) {
+      this.db.tx(() => {
+        this.db.run("UPDATE disputes SET status = 'cleared', closed_at = ? WHERE id = ?", now, disputeId);
+        const h = this.human(d.target_id);
+        if (h && h.status === "disputed") {
+          const back = h.prev_status === "proven" ? "proven" : "probation";
+          this.db.run("UPDATE humans SET status = ?, prev_status = NULL WHERE id = ?", back, h.id);
+          if (d.flagger_id) this.debit(d.flagger_id, 5, "false_flag", h.id, now);
+          if (back === "probation" && h.admitted_at !== null && h.admitted_at + this.cfg.disputeSeconds * 1000 <= now) {
+            this.promoteOne(h.id, now);
+          }
+        }
+      });
+      return { targetId: d.target_id, passed: true };
+    }
+    this.db.tx(() => {
+      this.db.run("UPDATE disputes SET status = 'upheld', closed_at = ? WHERE id = ?", now, disputeId);
+      this.removeHuman(d.target_id, now);
+    });
+    return { targetId: d.target_id, passed: false };
+  }
+
+  private promoteOne(humanId: string, now: number): void {
+    const h = this.human(humanId);
+    if (!h || h.status !== "probation" || h.admitted_at === null) return;
+    if (h.admitted_at + this.cfg.disputeSeconds * 1000 > now) return;
+    const open = this.db.all("SELECT id FROM disputes WHERE target_id = ? AND status = 'open'", humanId)[0];
+    if (open) return;
+    this.db.tx(() => {
+      this.db.run("UPDATE humans SET status = 'proven', proven_at = ?, prev_status = NULL WHERE id = ?", now, humanId);
+      if (!h.granted) this.db.run("UPDATE humans SET granted = 1 WHERE id = ?", humanId);
+      const commitment = forkCommitment(this.cfg.forkSecret, humanId);
+      this.db.run(
+        "INSERT OR IGNORE INTO forks(human_id, commitment, status, created) VALUES (?, ?, 'minted', ?)",
+        humanId, commitment, now,
+      );
+      this.db.run("INSERT OR IGNORE INTO meat(human_id, day, created_at) VALUES (?, ?, ?)", humanId, utcDay(now), now);
+    });
+  }
+
+  // ---- daily standing earn ----
+  branchOf(humanId: string): string | null {
+    let cur = this.human(humanId);
+    if (!cur) return null;
+    if (cur.voucher_id === null) return "founder";
+    const seen = new Set<string>();
+    while (cur.voucher_id !== null) {
+      if (seen.has(cur.id)) return null;
+      seen.add(cur.id);
+      const parent = this.human(cur.voucher_id);
+      if (!parent) return null;
+      if (parent.voucher_id === null) return cur.id;
+      cur = parent;
+    }
+    return null;
+  }
+
+  earnForDay(day: string, now: number): string[] {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return [];
+    const rows = this.db.all<{ room: string; human_id: string }>(
+      "SELECT room, human_id FROM room_daily WHERE day = ?",
+      day,
+    );
+    const rooms = new Map<string, Set<string>>();
+    const humanRooms = new Map<string, Set<string>>();
+    for (const r of rows) {
+      if (!rooms.has(r.room)) rooms.set(r.room, new Set());
+      rooms.get(r.room)!.add(r.human_id);
+      if (!humanRooms.has(r.human_id)) humanRooms.set(r.human_id, new Set());
+      humanRooms.get(r.human_id)!.add(r.room);
+    }
+    const branchCache = new Map<string, string | null>();
+    const branch = (id: string) => {
+      if (!branchCache.has(id)) branchCache.set(id, this.branchOf(id));
+      return branchCache.get(id)!;
+    };
+    const earned: string[] = [];
+    for (const humanId of humanRooms.keys()) {
+      const h = this.human(humanId);
+      if (!h || h.status !== "proven") continue;
+      const mine = branch(humanId);
+      if (!mine) continue;
+      let eligible = false;
+      for (const room of humanRooms.get(humanId)!) {
+        const set = rooms.get(room)!;
+        const others = new Set<string>();
+        for (const otherId of set) {
+          if (otherId === humanId) continue;
+          const other = this.human(otherId);
+          if (!other || (other.status !== "probation" && other.status !== "proven")) continue;
+          if (branch(otherId) !== mine) others.add(otherId);
+        }
+        if (others.size >= 2) { eligible = true; break; }
+      }
+      if (!eligible) continue;
+      const already = this.db.all("SELECT id FROM ledger WHERE human_id = ? AND kind = 'daily_earn' AND ref = ?", humanId, day)[0];
+      if (already) continue;
+      const total = Number(this.db.all<{ s: number }>(
+        "SELECT COALESCE(SUM(delta), 0) AS s FROM ledger WHERE human_id = ? AND kind = 'daily_earn'", humanId,
+      )[0]?.s ?? 0);
+      if (total >= this.cfg.standingCap) continue;
+      const amount = Math.min(this.cfg.standingPerDay, this.cfg.standingCap - total);
+      if (amount > 0) {
+        this.credit(humanId, amount, "daily_earn", day, now);
+        earned.push(humanId);
+      }
+    }
+    return earned;
+  }
+
+  // ---- interviews ----
+  getInterview(id: string): Interview | null {
+    return this.db.all<Interview>("SELECT * FROM interviews WHERE id = ?", id)[0] ?? null;
+  }
+
+  interviewProgress(iv: Interview): InterviewProgress {
+    return JSON.parse(iv.progress) as InterviewProgress;
+  }
+
+  latestInterview(humanId: string): Interview | null {
+    return this.db.all<Interview>("SELECT * FROM interviews WHERE human_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1", humanId)[0] ?? null;
+  }
+
+  latestActiveInterview(humanId: string): Interview | null {
+    return this.db.all<Interview>("SELECT * FROM interviews WHERE human_id = ? AND status = 'active' ORDER BY created_at DESC, rowid DESC LIMIT 1", humanId)[0] ?? null;
+  }
+
+  saveProgress(id: string, p: InterviewProgress): void {
+    this.db.run("UPDATE interviews SET progress = ? WHERE id = ?", JSON.stringify(p), id);
+  }
+
+  failInterview(interview: Interview, reason: string, now: number): void {
+    this.db.run("UPDATE interviews SET status = 'rejected', result = ? WHERE id = ?", reason, interview.id);
+    if (interview.code_hash.startsWith("dispute:")) {
+      const disputeId = interview.code_hash.slice("dispute:".length);
+      if (reason !== "busy") this.resolveDispute(disputeId, false, now);
+    }
+    this.kicked.add(interview.human_id);
+  }
+
+  acceptInterview(interviewId: string, result: string): void {
+    this.db.run("UPDATE interviews SET status = 'accepted', result = ? WHERE id = ?", result, interviewId);
+  }
+
+  canStartInterview(codeHash: string, ipKey: string, now: number): { ok: true } | { ok: false; error: string } {
+    const codeCount = Number(this.db.all<{ c: number }>("SELECT COUNT(*) AS c FROM interviews WHERE code_hash = ?", codeHash)[0]?.c ?? 0);
+    if (codeCount >= 3) return { ok: false, error: "rate_code" };
+    const ipCount = Number(this.db.all<{ c: number }>("SELECT COUNT(*) AS c FROM interviews WHERE ip_key = ? AND created_at > ?", ipKey, now - HOUR_MS)[0]?.c ?? 0);
+    if (ipCount >= 5) return { ok: false, error: "rate_ip" };
+    return { ok: true };
+  }
+
+  createInterview(
+    humanId: string, codeHash: string, ipKey: string, ipPrefix: string, seed: string, now: number,
+  ): { ok: true; interview: Interview } | { ok: false; error: string } {
+    const allowed = this.canStartInterview(codeHash, ipKey, now);
+    if (!allowed.ok) return allowed;
+    const id = randomId();
+    const progress: InterviewProgress = { stage: "asking", qIndex: 0, questionStartedAt: 0, draft: "", edits: [], answers: [] };
+    this.db.run(
+      "INSERT INTO interviews(id, human_id, code_hash, ip_key, ip_prefix, questions, seed, created_at, status, progress) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)",
+      id, humanId, codeHash, ipKey, ipPrefix, JSON.stringify(makeQuestions(seed)), seed, now, JSON.stringify(progress),
+    );
+    return { ok: true, interview: this.getInterview(id)! };
+  }
+
+  completeRegistration(p: {
+    challenge: string; humanId: string; name: string; credentialId: string; publicKey: string;
+    codeHash: string; founder: boolean; voucherId: string | null; ipKey: string; ipPrefix: string;
+    tokenHash: string; seed: string; now: number;
+  }): { human: Human; interview: Interview } {
+    return this.db.tx(() => {
+      const now = p.now;
+      if (!this.consumeChallenge(p.challenge, "register", now)) throw new StoreError("challenge_used");
+      if (p.founder) {
+        const used = this.db.all<{ v: string }>("SELECT v FROM meta WHERE k = 'founder_used'")[0]?.v === "1";
+        if (used) throw new StoreError("founder_used");
+        if (!this.cfg.founderCodeHash || !ctEqual(p.codeHash, this.cfg.founderCodeHash)) throw new StoreError("invalid_code");
+        this.db.run("INSERT OR REPLACE INTO meta(k, v) VALUES ('founder_used', '1')");
+      } else {
+        const valid = this.validateCodeHash(p.codeHash, now);
+        if (!valid || valid.kind !== "vouch") throw new StoreError("code_used");
+        const n = this.db.run(
+          "UPDATE vouch_codes SET used_at = ?, used_by = ? WHERE code_hash = ? AND used_at IS NULL AND lock_state = 'locked' AND expires_at > ?",
+          now, p.humanId, p.codeHash, now,
+        );
+        if (n !== 1) throw new StoreError("code_used");
+      }
+      if (this.db.all("SELECT id FROM credentials WHERE id = ?", p.credentialId)[0]) throw new StoreError("cred_exists");
+      const allowed = this.canStartInterview(p.codeHash, p.ipKey, now);
+      if (!allowed.ok) throw new StoreError(allowed.error);
+      if (this.human(p.humanId)) throw new StoreError("human_exists");
+
+      this.db.run(
+        `INSERT INTO humans(id, name, status, voucher_id, join_code_hash, voucher_code_hash, ip_prefix, created_at)
+         VALUES (?, ?, 'applicant', ?, ?, ?, ?, ?)`,
+        p.humanId, p.name, p.voucherId, p.codeHash, p.founder ? null : p.codeHash, p.ipPrefix, now,
+      );
+      this.db.run(
+        "INSERT INTO credentials(id, human_id, public_key, counter, created_at) VALUES (?, ?, ?, 0, ?)",
+        p.credentialId, p.humanId, p.publicKey, now,
+      );
+      if (p.founder) {
+        this.credit(p.humanId, this.cfg.founderStanding, "founder_standing", null, now);
+        this.db.run("UPDATE humans SET granted = 1 WHERE id = ?", p.humanId);
+      }
+      const ivId = randomId();
+      const progress: InterviewProgress = { stage: "asking", qIndex: 0, questionStartedAt: 0, draft: "", edits: [], answers: [] };
+      this.db.run(
+        "INSERT INTO interviews(id, human_id, code_hash, ip_key, ip_prefix, questions, seed, created_at, status, progress) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)",
+        ivId, p.humanId, p.codeHash, p.ipKey, p.ipPrefix, JSON.stringify(makeQuestions(p.seed)), p.seed, now, JSON.stringify(progress),
+      );
+      this.db.run(
+        "INSERT INTO sessions(token_hash, human_id, expires_at, fresh_until, created_at) VALUES (?, ?, ?, ?, ?)",
+        p.tokenHash, p.humanId, now + 12 * HOUR_MS, now + 30 * 60000, now,
+      );
+      return { human: this.human(p.humanId)!, interview: this.getInterview(ivId)! };
+    });
+  }
+
+  admitApplicant(humanId: string, now: number, scripted: boolean): Human {
+    const h = this.human(humanId);
+    if (!h || h.status !== "applicant") throw new StoreError("not_applicant");
+    this.db.tx(() => {
+      this.db.run("UPDATE humans SET status = 'probation', admitted_at = ? WHERE id = ?", now, humanId);
+      let auto: string | null = scripted ? "scripted" : null;
+      if (h.voucher_id) {
+        const prior = this.db.all<{ ip_prefix: string; admitted_at: number }>(
+          "SELECT ip_prefix, admitted_at FROM humans WHERE voucher_id = ? AND id != ? AND admitted_at IS NOT NULL",
+          h.voucher_id, humanId,
+        );
+        for (const p of prior) {
+          if (p.ip_prefix === h.ip_prefix || Math.abs(p.admitted_at - now) <= 10 * 60000) {
+            auto = "ring";
+            break;
+          }
+        }
+      }
+      if (auto) this.openDispute(humanId, null, auto, now);
+    });
+    return this.human(humanId)!;
+  }
+
+  // ---- sessions / challenges ----
+  saveChallenge(challenge: string, kind: string, now: number, meta: Record<string, unknown>): void {
+    this.db.run("DELETE FROM challenges WHERE expires_at < ?", now - DAY_MS);
+    this.db.run(
+      "INSERT INTO challenges(challenge, kind, expires_at, meta) VALUES (?, ?, ?, ?)",
+      challenge, kind, now + 300000, JSON.stringify(meta),
+    );
+  }
+
+  peekChallenge(challenge: string, kind: string, now: number): Record<string, any> | null {
+    const row = this.db.all<{ meta: string | null }>(
+      "SELECT meta FROM challenges WHERE challenge = ? AND kind = ? AND used_at IS NULL AND expires_at > ?",
+      challenge, kind, now,
+    )[0];
+    if (!row) return null;
+    return row.meta ? JSON.parse(row.meta) : {};
+  }
+
+  consumeChallenge(challenge: string, kind: string, now: number): boolean {
+    return this.db.run(
+      "UPDATE challenges SET used_at = ? WHERE challenge = ? AND kind = ? AND used_at IS NULL AND expires_at > ?",
+      now, challenge, kind, now,
+    ) === 1;
+  }
+
+  getSession(tokenHash: string, now: number): { human: Human; freshUntil: number; expiresAt: number } | null {
+    const s = this.db.all<{ human_id: string; expires_at: number; fresh_until: number }>(
+      "SELECT human_id, expires_at, fresh_until FROM sessions WHERE token_hash = ?", tokenHash,
+    )[0];
+    if (!s || s.expires_at <= now) return null;
+    const h = this.human(s.human_id);
+    if (!h || h.status === "removed") {
+      this.db.run("DELETE FROM sessions WHERE token_hash = ?", tokenHash);
+      return null;
+    }
+    return { human: h, freshUntil: s.fresh_until, expiresAt: s.expires_at };
+  }
+
+  deleteSession(tokenHash: string): void {
+    this.db.run("DELETE FROM sessions WHERE token_hash = ?", tokenHash);
+  }
+
+  createSession(humanId: string, tokenHash: string, now: number): void {
+    this.db.run(
+      "INSERT INTO sessions(token_hash, human_id, expires_at, fresh_until, created_at) VALUES (?, ?, ?, ?, ?)",
+      tokenHash, humanId, now + 12 * HOUR_MS, now + 30 * 60000, now,
+    );
+  }
+
+  completeLogin(challenge: string, tokenHash: string, humanId: string, credId: string, newCounter: number, now: number): Human {
+    return this.db.tx(() => {
+      if (!this.consumeChallenge(challenge, "login", now)) throw new StoreError("challenge_used");
+      const h = this.human(humanId);
+      if (!h || h.status === "removed") throw new StoreError("removed");
+      const cred = this.getCredential(credId);
+      if (!cred || cred.human_id !== humanId) throw new StoreError("cred");
+      this.updateCounter(credId, humanId, newCounter);
+      this.createSession(humanId, tokenHash, now);
+      return h;
+    });
+  }
+
+  completeReauth(challenge: string, tokenHash: string, humanId: string, credId: string, newCounter: number, now: number): Human {
+    return this.db.tx(() => {
+      if (!this.consumeChallenge(challenge, "reauth", now)) throw new StoreError("challenge_used");
+      const h = this.human(humanId);
+      if (!h || h.status === "removed") throw new StoreError("removed");
+      const cred = this.getCredential(credId);
+      if (!cred || cred.human_id !== humanId) throw new StoreError("cred");
+      this.updateCounter(credId, humanId, newCounter);
+      const n = this.db.run(
+        "UPDATE sessions SET fresh_until = ? WHERE token_hash = ? AND human_id = ? AND expires_at > ?",
+        now + 30 * 60000, tokenHash, humanId, now,
+      );
+      if (n !== 1) throw new StoreError("session");
+      return h;
+    });
+  }
+
+  private updateCounter(credId: string, humanId: string, newCounter: number): void {
+    this.db.run(
+      "UPDATE credentials SET counter = MAX(counter, ?) WHERE id = ? AND human_id = ?",
+      newCounter, credId, humanId,
+    );
+  }
+
+  getCredential(id: string): Credential | null {
+    return this.db.all<Credential>("SELECT * FROM credentials WHERE id = ?", id)[0] ?? null;
+  }
+
+  humanCredentialIds(humanId: string): string[] {
+    return this.db.all<{ id: string }>("SELECT id FROM credentials WHERE human_id = ?", humanId).map((r) => r.id);
+  }
+
+  completeDevice(challenge: string, humanId: string, credId: string, publicKey: string, now: number): void {
+    this.db.tx(() => {
+      if (!this.consumeChallenge(challenge, "device", now)) throw new StoreError("challenge_used");
+      const h = this.human(humanId);
+      if (!h || h.status !== "proven") throw new StoreError("proven_only");
+      if (this.db.all("SELECT id FROM credentials WHERE id = ?", credId)[0]) throw new StoreError("cred_exists");
+      this.db.run(
+        "INSERT INTO credentials(id, human_id, public_key, counter, created_at) VALUES (?, ?, ?, 0, ?)",
+        credId, humanId, publicKey, now,
+      );
+    });
+  }
+
+  // ---- due processing ----
+  processDue(now: number): void {
+    this.unlockExpired(now);
+    const activeIvs = this.db.all<Interview>("SELECT * FROM interviews WHERE status = 'active'");
+    for (const iv of activeIvs) {
+      try {
+        const p = this.interviewProgress(iv);
+        if (p.stage === "asking" && p.questionStartedAt > 0 && p.questionStartedAt + 45000 <= now) {
+          this.failInterview(iv, "timeout", now);
+        }
+      } catch {
+        this.failInterview(iv, "timeout", now);
+      }
+    }
+    const dueDisputes = this.db.all<{ id: string }>(
+      "SELECT id FROM disputes WHERE status = 'open' AND deadline_at <= ?", now,
+    );
+    for (const d of dueDisputes) this.resolveDispute(d.id, false, now);
+    const dueProbation = this.db.all<{ id: string }>(
+      "SELECT id FROM humans WHERE status = 'probation' AND admitted_at IS NOT NULL AND admitted_at + ? <= ?",
+      this.cfg.disputeSeconds * 1000, now,
+    );
+    for (const p of dueProbation) this.promoteOne(p.id, now);
+    const proven = this.db.all<{ id: string }>("SELECT id FROM humans WHERE status = 'proven'");
+    for (const h of proven) {
+      this.db.run("INSERT OR IGNORE INTO meat(human_id, day, created_at) VALUES (?, ?, ?)", h.id, utcDay(now), now);
+    }
+    this.earnForDay(utcDay(now), now);
+  }
+
+  nextDueAt(now: number): number | null {
+    const cands: number[] = [];
+    const add = (v: number | null | undefined) => {
+      if (typeof v === "number" && Number.isFinite(v)) cands.push(v);
+    };
+    const prob = this.db.all<{ t: number }>(
+      "SELECT MIN(admitted_at + ?) AS t FROM humans WHERE status = 'probation' AND admitted_at IS NOT NULL",
+      this.cfg.disputeSeconds * 1000,
+    )[0];
+    add(prob?.t);
+    const d = this.db.all<{ t: number }>("SELECT MIN(deadline_at) AS t FROM disputes WHERE status = 'open'")[0];
+    add(d?.t);
+    const v = this.db.all<{ t: number }>("SELECT MIN(expires_at) AS t FROM vouch_codes WHERE lock_state = 'locked' AND used_at IS NULL")[0];
+    add(v?.t);
+    const lockMs = this.cfg.vouchLockDays * DAY_MS;
+    const usedLock = this.db.all<{ t: number }>(
+      `SELECT MIN(h.admitted_at + ?) AS t FROM vouch_codes vc JOIN humans h ON h.id = vc.used_by
+       WHERE vc.lock_state = 'locked' AND vc.used_at IS NOT NULL AND h.admitted_at IS NOT NULL AND h.status != 'removed'`,
+      lockMs,
+    )[0];
+    add(usedLock?.t);
+    const ivs = this.db.all<Interview>("SELECT * FROM interviews WHERE status = 'active'");
+    for (const iv of ivs) {
+      try {
+        const p = this.interviewProgress(iv);
+        if (p.stage === "asking" && p.questionStartedAt > 0) add(p.questionStartedAt + 45000);
+      } catch {
+        add(now + 1000);
+      }
+    }
+    const anyProven = this.db.all("SELECT id FROM humans WHERE status = 'proven' LIMIT 1")[0];
+    if (anyProven) add(nextUtcMidnight(now));
+    if (!cands.length) return null;
+    return Math.min(...cands);
+  }
+
+  // ---- chat ----
+  history(room: string): { id: number; room: string; author: string; name: string; text: string; at: number }[] {
+    const rows = this.db.all<{ id: number; room: string; human_id: string; name: string; text: string; created_at: number }>(
+      "SELECT id, room, human_id, name, text, created_at FROM messages WHERE room = ? ORDER BY id DESC LIMIT 200", room,
+    );
+    return rows.reverse().map((r) => ({ id: r.id, room: r.room, author: r.human_id, name: r.name, text: r.text, at: r.created_at }));
+  }
+
+  addMessage(humanId: string, room: string, text: string, now: number): { ok: true; message: { id: number; room: string; author: string; name: string; text: string; at: number } } | { ok: false; reason: string } {
+    const h = this.human(humanId);
+    if (!h || (h.status !== "probation" && h.status !== "proven")) return { ok: false, reason: "auth" };
+    const c = Number(this.db.all<{ c: number }>(
+      "SELECT COUNT(*) AS c FROM messages WHERE human_id = ? AND created_at > ?", humanId, now - 60000,
+    )[0]?.c ?? 0);
+    if (c >= 12) return { ok: false, reason: "rate" };
+    if (text.length < 1 || text.length > 500) return { ok: false, reason: "length" };
+    let id = 0;
+    this.db.tx(() => {
+      const day = utcDay(now);
+      this.db.run("INSERT INTO messages(room, human_id, name, text, created_at) VALUES (?, ?, ?, ?, ?)", room, humanId, h.name, text, now);
+      id = Number(this.db.all<{ id: number }>("SELECT last_insert_rowid() AS id")[0]!.id);
+      this.db.run("INSERT OR IGNORE INTO room_daily(day, room, human_id) VALUES (?, ?, ?)", day, room, humanId);
+      this.db.run(
+        "DELETE FROM messages WHERE room = ? AND id NOT IN (SELECT id FROM messages WHERE room = ? ORDER BY id DESC LIMIT 200)",
+        room, room,
+      );
+      this.earnForDay(day, now);
+    });
+    return { ok: true, message: { id, room, author: humanId, name: h.name, text, at: now } };
+  }
+
+  messageAuthor(messageId: number): string | null {
+    return this.db.all<{ human_id: string }>("SELECT human_id FROM messages WHERE id = ?", messageId)[0]?.human_id ?? null;
+  }
+
+  getChatDraft(wsId: string): { text: string; edits: EditEvent[]; room: string } {
+    const row = this.db.all<{ text: string; edits: string; room: string }>("SELECT text, edits, room FROM chat_drafts WHERE ws_id = ?", wsId)[0];
+    if (!row) return { text: "", edits: [], room: "lounge" };
+    return { text: row.text, edits: JSON.parse(row.edits) as EditEvent[], room: row.room };
+  }
+
+  saveChatDraft(wsId: string, humanId: string, room: string, text: string, edits: EditEvent[], now: number): void {
+    this.db.run(
+      `INSERT INTO chat_drafts(ws_id, human_id, room, text, edits, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(ws_id) DO UPDATE SET room = excluded.room, text = excluded.text, edits = excluded.edits, updated_at = excluded.updated_at`,
+      wsId, humanId, room, text, JSON.stringify(edits), now,
+    );
+  }
+
+  deleteChatDraft(wsId: string): void {
+    this.db.run("DELETE FROM chat_drafts WHERE ws_id = ?", wsId);
+  }
+
+  applyDraftEdit(text: string, at: number, del: number, ins: string): string | null {
+    if (typeof ins !== "string" || text.length + ins.length - del > 500) return null;
+    return applyEdit(text, at, del, ins);
+  }
+
+  // ---- public feed (all signed-in humans see every post) ----
+  addPost(
+    humanId: string,
+    rawText: unknown,
+    rawParentId: unknown,
+    now: number,
+  ):
+    | { ok: true; post: { id: number; author: string; name: string; text: string; at: number; parentId: number | null } }
+    | { ok: false; reason: string } {
+    const h = this.human(humanId);
+    if (!h || (h.status !== "probation" && h.status !== "proven")) return { ok: false, reason: "auth" };
+    if (typeof rawText !== "string") return { ok: false, reason: "length" };
+    const text = rawText.trim();
+    if (text.length < 1 || text.length > 280) return { ok: false, reason: "length" };
+    let parentId: number | null = null;
+    if (rawParentId !== null && rawParentId !== undefined) {
+      if (typeof rawParentId !== "number" || !Number.isInteger(rawParentId)) return { ok: false, reason: "bad_parent" };
+      const parent = this.db.all<{ id: number; parent_id: number | null; status: string }>(
+        "SELECT p.id, p.parent_id, h.status FROM posts p JOIN humans h ON h.id = p.human_id WHERE p.id = ?",
+        rawParentId,
+      )[0];
+      if (!parent || parent.status === "removed") return { ok: false, reason: "bad_parent" };
+      if (parent.parent_id !== null) {
+        const root = this.db.all<{ id: number; status: string }>(
+          "SELECT p.id, h.status FROM posts p JOIN humans h ON h.id = p.human_id WHERE p.id = ?",
+          parent.parent_id,
+        )[0];
+        if (!root || root.status === "removed") return { ok: false, reason: "bad_parent" };
+        parentId = root.id;
+      } else {
+        parentId = parent.id;
+      }
+    }
+    const recent = Number(this.db.all<{ c: number }>(
+      "SELECT COUNT(*) AS c FROM posts WHERE human_id = ? AND created_at > ?",
+      humanId, now - 60000,
+    )[0]?.c ?? 0);
+    if (recent >= 30) return { ok: false, reason: "rate" };
+    this.db.run(
+      "INSERT INTO posts(human_id, parent_id, text, created_at) VALUES (?, ?, ?, ?)",
+      humanId, parentId, text, now,
+    );
+    const id = Number(this.db.all<{ id: number }>("SELECT last_insert_rowid() AS id")[0]!.id);
+    return { ok: true, post: { id, author: humanId, name: h.name, text, at: now, parentId } };
+  }
+
+  feed(viewerId: string, limit = 200, now = Date.now()): FeedPost[] {
+    const humans = this.db.all<RankingHuman>("SELECT id, voucher_id, status FROM humans");
+    const degrees = vouchDegrees(viewerId, humans);
+    const rows = this.db.all<{ id: number; author: string; name: string; text: string; created_at: number }>(
+      `SELECT p.id, p.human_id AS author, h.name, p.text, p.created_at
+       FROM posts p JOIN humans h ON h.id = p.human_id
+       WHERE p.parent_id IS NULL AND h.status != 'removed'`,
+    );
+    const ledger = this.db.all<LedgerEntry>("SELECT human_id, delta, created_at FROM ledger");
+    const stats = new Map<string, AuthorRankStats>();
+    for (const row of rows) {
+      if (stats.has(row.author)) continue;
+      stats.set(row.author, authorRankStats(row.author, humans, ledger, now));
+    }
+    const ranked = rankFeed(rows, degrees, stats).slice(0, limit);
+    const repliesByParent = new Map<number, FeedReply[]>();
+    if (ranked.length) {
+      const placeholders = ranked.map(() => "?").join(",");
+      const replyRows = this.db.all<{
+        id: number; parent_id: number; author: string; name: string; text: string; created_at: number;
+      }>(
+        `SELECT p.id, p.parent_id, p.human_id AS author, h.name, p.text, p.created_at
+         FROM posts p JOIN humans h ON h.id = p.human_id
+         WHERE p.parent_id IN (${placeholders}) AND h.status != 'removed'
+         ORDER BY p.created_at ASC, p.id ASC`,
+        ...ranked.map((p) => p.id),
+      );
+      for (const r of replyRows) {
+        const list = repliesByParent.get(r.parent_id);
+        const reply: FeedReply = { id: r.id, author: r.author, name: r.name, text: r.text, at: r.created_at };
+        if (list) list.push(reply);
+        else repliesByParent.set(r.parent_id, [reply]);
+      }
+    }
+    return ranked.map((p) => ({
+      id: p.id,
+      author: p.author,
+      name: p.name,
+      text: p.text,
+      at: p.created_at,
+      degree: p.degree,
+      replies: repliesByParent.get(p.id) ?? [],
+    }));
+  }
+
+  // ---- pseudonym ----
+  rename(humanId: string, name: string, now: number): { ok: true } | { ok: false; error: string } {
+    const h = this.human(humanId);
+    if (!h) return { ok: false, error: "not_found" };
+    if (h.name_edited) return { ok: false, error: "once" };
+    if (h.status === "removed") return { ok: false, error: "removed" };
+    this.db.run("UPDATE humans SET name = ?, name_edited = 1 WHERE id = ?", name, humanId);
+    return { ok: true };
+  }
+
+  // ---- presale / meat / outbox / forks ----
+  presaleHeld(humanId: string): boolean {
+    return this.db.all<{ held: number }>("SELECT held FROM presale WHERE human_id = ?", humanId)[0]?.held === 1;
+  }
+
+  reservePresale(humanId: string, now: number): { ok: true; held: true } | { ok: false; error: string } {
+    if (this.presaleHeld(humanId)) return { ok: true, held: true };
+    const count = Number(this.db.all<{ c: number }>("SELECT COUNT(*) AS c FROM presale WHERE held = 1")[0]?.c ?? 0);
+    if (count >= this.cap) return { ok: false, error: "full" };
+    this.db.tx(() => {
+      this.db.run(
+        `INSERT INTO presale(human_id, held, updated_at) VALUES (?, 1, ?)
+         ON CONFLICT(human_id) DO UPDATE SET held = 1, updated_at = excluded.updated_at`,
+        humanId, now,
+      );
+      this.db.run("INSERT INTO outbox(kind, human_id, payload, status, created_at) VALUES ('presale_hold', ?, ?, 'pending', ?)", humanId, JSON.stringify({ kind: "presale_hold" }), now);
+    });
+    return { ok: true, held: true };
+  }
+
+  cancelPresale(humanId: string, now: number): void {
+    this.db.tx(() => {
+      this.db.run("UPDATE presale SET held = 0, updated_at = ? WHERE human_id = ?", now, humanId);
+      this.db.run("UPDATE outbox SET status = 'cancelled' WHERE human_id = ? AND kind = 'presale_hold' AND status = 'pending'", humanId);
+    });
+  }
+
+  meatShares(humanId: string): string[] {
+    return this.db.all<{ day: string }>("SELECT day FROM meat WHERE human_id = ? ORDER BY day", humanId).map((r) => r.day);
+  }
+
+  outboxRows(): { id: number; kind: string; human_id: string; status: string; payload: string }[] {
+    return this.db.all("SELECT id, kind, human_id, status, payload FROM outbox ORDER BY id");
+  }
+
+  forksList(): { commitment: string; created: string; status: string }[] {
+    return this.db.all<{ commitment: string; created: string; status: string }>(
+      "SELECT commitment, date(created / 1000, 'unixepoch') AS created, status FROM forks ORDER BY commitment ASC",
+    );
+  }
+
+  forkFor(humanId: string): { commitment: string; status: string; created: number } | null {
+    return this.db.all<{ commitment: string; status: string; created: number }>(
+      "SELECT commitment, status, created FROM forks WHERE human_id = ?", humanId,
+    )[0] ?? null;
+  }
+
+  // ---- advanced self view ----
+  advancedFor(humanId: string, now: number): {
+    fork: { commitment: string; status: string } | null;
+    balance: number;
+    vouches: { created: number; used: number; unused: number; expired: number };
+    slashes: { count: number; rows: { kind: string; delta: number; created_at: number }[] };
+    swaps: { available: false };
+    mining: { available: true; meatShareDays: number };
+    sharedBalance: { available: false };
+  } {
+    const h = this.human(humanId);
+    const forkRow = this.forkFor(humanId);
+    const vc = this.db.all<{ created: number; used: number; unused: number; expired: number }>(
+      `SELECT COUNT(*) AS created,
+         COALESCE(SUM(CASE WHEN used_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS used,
+         COALESCE(SUM(CASE WHEN used_at IS NULL AND expires_at > ? THEN 1 ELSE 0 END), 0) AS unused,
+         COALESCE(SUM(CASE WHEN used_at IS NULL AND expires_at <= ? THEN 1 ELSE 0 END), 0) AS expired
+       FROM vouch_codes WHERE voucher_id = ?`,
+      now, now, humanId,
+    )[0];
+    const slashRows = this.db.all<{ kind: string; delta: number; created_at: number }>(
+      "SELECT kind, delta, created_at FROM ledger WHERE human_id = ? AND kind LIKE '%slash%' ORDER BY id",
+      humanId,
+    ).map((r) => ({ kind: r.kind, delta: Number(r.delta), created_at: Number(r.created_at) }));
+    return {
+      fork: forkRow ? { commitment: forkRow.commitment, status: forkRow.status } : null,
+      balance: this.balance(humanId),
+      vouches: {
+        created: Number(vc?.created ?? 0),
+        used: Number(vc?.used ?? 0),
+        unused: Number(vc?.unused ?? 0),
+        expired: Number(vc?.expired ?? 0),
+      },
+      slashes: { count: Number(h?.slashes ?? 0), rows: slashRows },
+      swaps: { available: false },
+      mining: { available: true, meatShareDays: this.meatShares(humanId).length },
+      sharedBalance: { available: false },
+    };
+  }
+
+  // ---- tickets / ledger ----
+  burnJti(jti: string, expiresAt: number, now: number): boolean {
+    this.db.run("DELETE FROM jtis WHERE expires_at < ?", now - HOUR_MS);
+    const n = this.db.run("INSERT OR IGNORE INTO jtis(jti, expires_at) VALUES (?, ?)", jti, expiresAt);
+    return n === 1;
+  }
+
+  ledgerRows(humanId: string): { delta: number; kind: string; ref: string | null; created_at: number }[] {
+    return this.db.all("SELECT delta, kind, ref, created_at FROM ledger WHERE human_id = ? ORDER BY id", humanId);
+  }
+}

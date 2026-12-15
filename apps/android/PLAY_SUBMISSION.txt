@@ -1,0 +1,1 @@
+Not submitted to Google Play: no Google Play service-account credentials were available; signed APK left at dist/humanchat.apk.
