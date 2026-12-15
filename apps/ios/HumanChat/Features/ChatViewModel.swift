@@ -64,6 +64,7 @@ final class ChatViewModel: ObservableObject {
     var nameEditDisabled: Bool { me?.nameEdited ?? false }
     var nameEditTitle: String { (me?.nameEdited ?? false) ? "Name set" : "Edit name" }
     var canFlag: Bool { me?.status == .proven }
+    var doorsVisible: Bool { me?.status == .proven }
 
     // MARK: - Lifecycle
 

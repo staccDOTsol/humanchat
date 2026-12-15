@@ -66,6 +66,12 @@ struct ChatView: View {
 
     private var actions: some View {
         FlowLayout(spacing: 8) {
+            if vm.doorsVisible {
+                SecondaryButton(title: "Doors", disabled: false) {
+                    model.show(.doors)
+                }
+                .accessibilityIdentifier("nav-doors")
+            }
             if vm.reauthVisible {
                 SecondaryButton(title: "Verify again", disabled: vm.reauthBusy) {
                     vm.reauth()

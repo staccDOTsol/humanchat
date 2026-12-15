@@ -145,10 +145,12 @@ final class FakeAPI: HumanChatAPI {
     var flagResult: Result<Void, Error> = .success(())
     var presaleReserveResult: Result<Bool, Error> = .success(true)
     var presaleCancelResult: Result<Bool, Error> = .success(false)
+    var ticketResult: Result<String, Error> = .failure(APIError(code: "server", status: 500))
     var logoutResult: Result<Void, Error> = .success(())
 
     private(set) var calls: [String] = []
     private(set) var flagTargets: [String] = []
+    private(set) var ticketAudiences: [String] = []
     private(set) var clearedSession = 0
 
     func me() async throws -> Human {
@@ -220,6 +222,12 @@ final class FakeAPI: HumanChatAPI {
     func presaleCancel() async throws -> Bool {
         calls.append("presaleCancel")
         return try presaleCancelResult.get()
+    }
+
+    func ticket(audience: String) async throws -> String {
+        calls.append("ticket")
+        ticketAudiences.append(audience)
+        return try ticketResult.get()
     }
 
     func logout() async throws {

@@ -1,0 +1,61 @@
+{
+  "name": "humans-only",
+  "version": "1.0.0",
+  "description": "Verify 60 s Ed25519 humanchat tickets, burn single-use jti values, cap one presale spot per proven human, and render one Enter button. No runtime dependencies.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "import": "./dist/worker.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "import": "./dist/node.js"
+    },
+    "./express": {
+      "types": "./dist/express.d.ts",
+      "import": "./dist/express.js"
+    },
+    "./presale": {
+      "types": "./dist/presale.d.ts",
+      "import": "./dist/presale.js"
+    },
+    "./browser": {
+      "types": "./dist/browser.d.ts",
+      "import": "./dist/browser.js"
+    },
+    "./issuer": {
+      "types": "./dist/issuer.d.ts",
+      "import": "./dist/issuer.js"
+    },
+    "./redeem-server": {
+      "types": "./dist/redeem-server.d.ts",
+      "import": "./dist/redeem-server.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "TICKET.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/fix-dts.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json",
+    "verify:dist": "node scripts/verify-dist.mjs && tsc -p tsconfig.consumer.json",
+    "test": "node --test test/*.test.ts",
+    "check": "npm run typecheck && npm run build && npm run verify:dist && npm test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^5.9.3"
+  }
+}

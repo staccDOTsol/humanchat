@@ -85,4 +85,10 @@ final class AppModelTests: XCTestCase {
         model.routeByStatus(.proven)
         XCTAssertEqual(model.screen, .chat)
     }
+
+    func testDoorsScreenCanBeShownFromChat() {
+        let model = AppModel(api: FakeAPI(), passkeys: FakePasskeys())
+        model.show(.doors)
+        XCTAssertEqual(model.screen, .doors)
+    }
 }

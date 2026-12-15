@@ -22,6 +22,8 @@ struct RootView: View {
                 DisputeView(model: model)
             case .chat:
                 ChatView(model: model)
+            case .doors:
+                DoorsView(model: model)
             case .gone:
                 GoneView(model: model)
             }

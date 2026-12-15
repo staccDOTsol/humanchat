@@ -7,9 +7,6 @@ struct LandingView: View {
     @State private var message = ""
     @State private var bad = false
 
-    static let proxyNoteText = "This website is a proxy, not ideal, convenience only. If you care, download the app."
-    static let proxyNoteURL = URL(string: "https://github.com/staccDOTsol/humanchat/releases/tag/v1.0.0")!
-
     var body: some View {
         ScreenContainer {
             Text("Humans chat with humans. Every human here was vouched for.")

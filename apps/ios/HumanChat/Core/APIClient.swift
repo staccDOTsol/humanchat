@@ -19,6 +19,7 @@ protocol HumanChatAPI: AnyObject {
     func flag(targetId: String) async throws
     func presaleReserve() async throws -> Bool
     func presaleCancel() async throws -> Bool
+    func ticket(audience: String) async throws -> String
     func logout() async throws
     func webSocketRequest(mode: String, interviewId: String?) throws -> URLRequest
     func clearSession()
@@ -162,6 +163,15 @@ final class APIClient: HumanChatAPI {
         return res.held ?? false
     }
 
+    func ticket(audience: String) async throws -> String {
+        struct Body: Encodable { let audience: String }
+        let res: TicketResponse = try await post("/api/ticket", body: Body(audience: audience))
+        guard let ticket = res.ticket, !ticket.isEmpty else {
+            throw APIError(code: res.error ?? "server", status: 200)
+        }
+        return ticket
+    }
+
     func logout() async throws {
         defer { tokenStore.token = nil }
         let (_, http): (SimpleResponse, HTTPURLResponse) = try await postWithResponse("/api/logout", body: EmptyBody())
@@ -199,6 +209,7 @@ final class APIClient: HumanChatAPI {
     private struct NameResponse: Decodable { let ok: Bool?; let name: String?; let error: String? }
     private struct VouchResponse: Decodable { let ok: Bool?; let code: String?; let path: String?; let expiresAt: Double?; let error: String? }
     private struct HeldResponse: Decodable { let ok: Bool?; let held: Bool?; let error: String? }
+    private struct TicketResponse: Decodable { let ok: Bool?; let ticket: String?; let audience: String?; let expiresAt: Double?; let error: String? }
     private struct SimpleResponse: Decodable { let ok: Bool?; let error: String? }
 
     private func makeRequest(_ method: String, _ path: String, bodyData: Data?, authenticated: Bool) throws -> URLRequest {

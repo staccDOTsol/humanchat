@@ -145,6 +145,23 @@ const server = http.createServer(async (req, res) => {
         if (user.status !== "proven") return sendJson(res, 403, { ok: false, error: "proven_only" });
         user.presaleHeld = false;
         return sendJson(res, 200, { ok: true, held: false });
+      case "/api/ticket": {
+        if (user.status !== "proven") return sendJson(res, 403, { ok: false, error: "proven_only" });
+        const tickets = {
+          zoo: "mock-pass-one",
+          lping: "mock-pass-two",
+          surebets: "mock-pass-three",
+          "hashfun-presale": "mock-pass-four",
+        };
+        const ticket = tickets[body.audience];
+        if (!ticket) return sendJson(res, 400, { ok: false, error: "bad_audience" });
+        return sendJson(res, 200, {
+          ok: true,
+          ticket,
+          audience: body.audience,
+          expiresAt: NOW + 60000,
+        });
+      }
       case "/api/vouch":
         if (user.status !== "proven") return sendJson(res, 403, { ok: false, error: "proven_only" });
         if (user.frozen) return sendJson(res, 403, { ok: false, error: "frozen" });

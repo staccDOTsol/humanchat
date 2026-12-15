@@ -43,10 +43,12 @@ browser UI does.
 
 Details worth knowing:
 
-- **First screen:** the landing screen shows only "Humans chat with humans. Every human here was vouched for.",
-  the single primary button "Sign in with a passkey", and an empty status line. It contains none of
-  chain, coin, wallet, mining, token (or the other prohibited terms). A UI test scans every label on
-  the screen and a unit test checks the copy.
+- **First screen:** the landing screen shows "Humans chat with humans. Every human here was vouched for.",
+  the same proxy warning the website shows ("This website is a proxy, not ideal, convenience only. If you
+  care, download the app." with "download the app" linking to the v1.0.0 release), the single primary
+  button "Sign in with a passkey", and an empty status line. It contains none of chain, coin, wallet,
+  mining, token (or the other prohibited terms). A UI test scans every label on the screen and checks
+  that the warning text is present.
 - **Streamed typing:** answers and chat messages are sent as `{type:"edit",at,del,ins}` frames computed on
   UTF-16 code units (same offsets as JavaScript `String`), and finalized with `final` / `send` frames.
   Paste and drop are refused in the text view, with the same on-screen copy as the web app.

@@ -181,6 +181,8 @@ final class APIClientTests: XCTestCase {
                 return jsonResponse(200, body: #"{"ok":true,"held":true}"#)
             case "/api/presale/cancel":
                 return jsonResponse(200, body: #"{"ok":true,"held":false}"#)
+            case "/api/ticket":
+                return jsonResponse(200, body: #"{"ok":true,"ticket":"hdr.pay.sig","audience":"zoo","expiresAt":1767225660000}"#)
             default:
                 return jsonResponse(404, body: #"{"ok":false,"error":"not_found"}"#)
             }
@@ -223,6 +225,61 @@ final class APIClientTests: XCTestCase {
         body = try requestBody()
         XCTAssertEqual(body["targetId"] as? String, "h2")
 
+        let reserved = try await client.presaleReserve()
+        XCTAssertEqual(reserved, true)
+        let cancelled = try await client.presaleCancel()
+        XCTAssertEqual(cancelled, false)
+
+        let ticket = try await client.ticket(audience: "zoo")
+        XCTAssertEqual(ticket, "hdr.pay.sig")
+        body = try requestBody()
+        XCTAssertEqual(body["audience"] as? String, "zoo")
+    }
+
+    func testTicketPostsAudienceAndReturnsTicket() async throws {
+        MockURLProtocol.handler = { _, _ in
+            jsonResponse(200, body: #"{"ok":true,"ticket":"hdr.pay.sig","audience":"hashfun-presale","expiresAt":1767225660000}"#)
+        }
+        let (client, _) = makeClient(token: "abc")
+        let ticket = try await client.ticket(audience: "hashfun-presale")
+        XCTAssertEqual(ticket, "hdr.pay.sig")
+        let request = try XCTUnwrap(MockURLProtocol.lastRequest)
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.url?.absoluteString, "https://humanchat.fyi/api/ticket")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Origin"), "https://humanchat.fyi")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Sec-Fetch-Site"), "same-origin")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "__Host-hc=abc")
+        let body = try requestBody()
+        XCTAssertEqual(body["audience"] as? String, "hashfun-presale")
+    }
+
+    func testTicketRejectsEmptyTicketAndSurfacesProvenOnlyError() async {
+        MockURLProtocol.handler = { _, _ in jsonResponse(200, body: #"{"ok":true,"ticket":""}"#) }
+        let (client, _) = makeClient(token: "abc")
+        do {
+            _ = try await client.ticket(audience: "zoo")
+            XCTFail("expected throw")
+        } catch {
+            XCTAssertEqual(error as? APIError, APIError(code: "server", status: 200))
+        }
+
+        MockURLProtocol.handler = { _, _ in jsonResponse(403, body: #"{"ok":false,"error":"proven_only"}"#) }
+        do {
+            _ = try await client.ticket(audience: "zoo")
+            XCTFail("expected throw")
+        } catch {
+            XCTAssertEqual(error as? APIError, APIError(code: "proven_only", status: 403))
+        }
+    }
+
+    func testPresaleReserveAndCancel() async throws {
+        MockURLProtocol.handler = { request, _ in
+            if request.url?.path == "/api/presale/reserve" {
+                return jsonResponse(200, body: #"{"ok":true,"held":true}"#)
+            }
+            return jsonResponse(200, body: #"{"ok":true,"held":false}"#)
+        }
+        let (client, _) = makeClient(token: "abc")
         let reserved = try await client.presaleReserve()
         XCTAssertEqual(reserved, true)
         let cancelled = try await client.presaleCancel()

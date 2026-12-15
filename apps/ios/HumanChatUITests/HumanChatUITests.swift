@@ -228,6 +228,50 @@ final class HumanChatUITests: XCTestCase {
         XCTAssertFalse(vouch.isEnabled)
         XCTAssertFalse(presale.isEnabled)
         XCTAssertFalse(app.buttons["chat-reauth-btn"].exists)
+        XCTAssertFalse(app.buttons["nav-doors"].exists)
+    }
+
+    func testProvenDoorsIssuePassesAndPresale() {
+        let app = launch(token: "proven")
+        let name = app.staticTexts["chat-name"]
+        XCTAssertTrue(name.waitForExistence(timeout: 20))
+        waitForLabel(name, "Calm Otter 123")
+
+        let doorsNav = app.buttons["nav-doors"]
+        XCTAssertTrue(doorsNav.waitForExistence(timeout: 5))
+        doorsNav.tap()
+
+        XCTAssertTrue(app.descendants(matching: .any)["doors"].waitForExistence(timeout: 10))
+        for id in ["ticket-zoo", "ticket-lping", "ticket-surebets", "ticket-hashfun-presale", "presale-reserve", "presale-cancel"] {
+            XCTAssertTrue(app.buttons[id].exists, "missing \(id)")
+        }
+        XCTAssertEqual(app.staticTexts["presale-status"].label, "No spot held")
+        attach("doors")
+
+        for (id, ticket) in [
+            ("ticket-zoo", "mock-pass-one"),
+            ("ticket-lping", "mock-pass-two"),
+            ("ticket-surebets", "mock-pass-three"),
+            ("ticket-hashfun-presale", "mock-pass-four"),
+        ] {
+            app.buttons[id].tap()
+            waitForLabel(app.staticTexts["ticket-output"], ticket, timeout: 5)
+        }
+
+        app.buttons["presale-reserve"].tap()
+        waitForLabel(app.staticTexts["presale-status"], "1 spot held")
+        app.buttons["presale-cancel"].tap()
+        waitForLabel(app.staticTexts["presale-status"], "No spot held")
+
+        let labels = app.staticTexts.allElementsBoundByIndex.map(\.label)
+            + app.buttons.allElementsBoundByIndex.map(\.label)
+            + app.otherElements.allElementsBoundByIndex.map(\.label)
+        for label in labels where !label.isEmpty {
+            let lower = label.lowercased()
+            for word in forbidden {
+                XCTAssertFalse(lower.contains(word), "doors screen contains '\(word)' in '\(label)'")
+            }
+        }
     }
 
     // MARK: - Interview and dispute

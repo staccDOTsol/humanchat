@@ -342,6 +342,7 @@ final class ChatViewModelTests: XCTestCase {
         XCTAssertEqual(h.vm.presaleStateText, "No spot held")
         XCTAssertEqual(h.vm.nameEditTitle, "Edit name")
         XCTAssertFalse(h.vm.nameEditDisabled)
+        XCTAssertFalse(h.vm.doorsVisible)
     }
 
     func testFrozenAndNamedProfileGating() async {
@@ -352,6 +353,7 @@ final class ChatViewModelTests: XCTestCase {
         XCTAssertFalse(h.vm.presaleDisabled)
         XCTAssertTrue(h.vm.vouchDisabled)
         XCTAssertEqual(h.vm.vouchHint, "Invites are paused")
+        XCTAssertTrue(h.vm.doorsVisible)
 
         let named = makeHuman(nameEdited: true, status: .proven)
         let n = makeChat(human: named)
