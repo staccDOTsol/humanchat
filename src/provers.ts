@@ -94,6 +94,31 @@ async function fetchTimed(doFetch: typeof fetch, url: string, init: RequestInit,
   }
 }
 
+
+async function pickProverModel(
+  doFetch: typeof fetch,
+  base: string,
+  remaining: () => number,
+  skip?: string,
+): Promise<string | null> {
+  try {
+    const res = await fetchTimed(doFetch, base + "/v1/models", {
+      method: "GET",
+      headers: { accept: "application/json" },
+    }, remaining());
+    if (!res.ok) return null;
+    const data = (await res.json()) as { data?: Array<{ id?: unknown; recommended?: unknown; live_workers?: unknown }> };
+    const rows = Array.isArray(data.data) ? data.data : [];
+    const ids = rows
+      .filter((row) => typeof row.id === "string" && row.id && row.id !== skip)
+      .sort((a, b) => Number(b.recommended === true) - Number(a.recommended === true) || Number(b.live_workers ?? 0) - Number(a.live_workers ?? 0));
+    const id = ids[0]?.id;
+    return typeof id === "string" ? id : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function callProver(
   baseUrl: string,
   roleIndex: number,
@@ -102,7 +127,7 @@ export async function callProver(
 ): Promise<ProverResult> {
   const doFetch = opts.fetchImpl ?? fetch;
   const now = opts.now ?? Date.now;
-  const timeoutMs = opts.timeoutMs ?? 20000;
+  const timeoutMs = opts.timeoutMs ?? 45000;
   const deadline = Date.now() + timeoutMs;
   const remaining = () => deadline - Date.now();
   const base = baseUrl.replace(/\/+$/, "");
@@ -126,7 +151,9 @@ export async function callProver(
       process: input.process ?? null,
     });
     const role = PROVER_ROLES[roleIndex] ?? PROVER_ROLES[0];
-    const res = await fetchTimed(doFetch, base + "/v1/chat/completions", {
+    const model = await pickProverModel(doFetch, base, remaining);
+    if (!model) return fail("no_model");
+    const post = (chosen: string) => fetchTimed(doFetch, base + "/v1/chat/completions", {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -134,7 +161,7 @@ export async function callProver(
         "X-Qwencoin-Work": work,
       },
       body: JSON.stringify({
-        model: "qwencoin",
+        model: chosen,
         temperature: 0.1,
         max_tokens: 120,
         messages: [
@@ -143,6 +170,15 @@ export async function callProver(
         ],
       }),
     }, remaining());
+    let res = await post(model);
+    if (res.status === 404) {
+      const fallback = await pickProverModel(doFetch, base, remaining, model);
+      if (fallback && fallback !== model) res = await post(fallback);
+    }
+    for (let attempt = 0; res.status === 429 && attempt < 6 && remaining() > 1500; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      res = await post(model);
+    }
     if (!res.ok) return fail("prover_http");
     const data = (await res.json()) as any;
     const content = data?.choices?.[0]?.message?.content ?? data?.content ?? data?.message?.content ?? data;
@@ -160,17 +196,17 @@ export async function runProvers(
   input: ProverInput,
   opts: ProverOpts & { onResult?: (index: number, result: ProverResult) => void } = {},
 ): Promise<{ results: ProverResult[]; passCount: number; admitted: boolean; busy: boolean }> {
-  const results = await Promise.all(
-    PROVER_ROLES.map(async (_role, i) => {
-      const r = await callProver(baseUrl, i, input, opts);
-      try {
-        opts.onResult?.(i, r);
-      } catch {
-        // UI callback must not affect scoring
-      }
-      return r;
-    }),
-  );
+  // One live worker rejects overlapping calls with 429, which the interview shows as busy.
+  const results: ProverResult[] = [];
+  for (let i = 0; i < PROVER_ROLES.length; i++) {
+    const r = await callProver(baseUrl, i, input, opts);
+    try {
+      opts.onResult?.(i, r);
+    } catch {
+      // UI callback must not affect scoring
+    }
+    results.push(r);
+  }
   const passCount = results.filter((r) => r.ok && r.pass).length;
   const anyBusy = results.some((r) => r.busy);
   return { results, passCount, admitted: passCount >= 2, busy: anyBusy && passCount < 2 };
