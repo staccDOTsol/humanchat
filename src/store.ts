@@ -688,11 +688,9 @@ export class Store {
     this.db.run("UPDATE interviews SET status = 'accepted', result = ? WHERE id = ?", result, interviewId);
   }
 
-  canStartInterview(codeHash: string, ipKey: string, now: number): { ok: true } | { ok: false; error: string } {
-    const codeCount = Number(this.db.all<{ c: number }>("SELECT COUNT(*) AS c FROM interviews WHERE code_hash = ?", codeHash)[0]?.c ?? 0);
-    if (codeCount >= 3) return { ok: false, error: "rate_code" };
-    const ipCount = Number(this.db.all<{ c: number }>("SELECT COUNT(*) AS c FROM interviews WHERE ip_key = ? AND created_at > ?", ipKey, now - HOUR_MS)[0]?.c ?? 0);
-    if (ipCount >= 5) return { ok: false, error: "rate_ip" };
+  canStartInterview(_codeHash: string, _ipKey: string, _now: number): { ok: true } | { ok: false; error: string } {
+    // Many interviews have to be able to start at once, including retries after a failed check.
+    // The old caps (3 per invite code, ever, and 5 per network per hour) blocked that.
     return { ok: true };
   }
 
