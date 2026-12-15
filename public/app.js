@@ -14,6 +14,8 @@
   var interviewDeadlineLocal = 0;
   var interviewTimerId = null;
   var interviewQuestionIndex = 0;
+  var interviewFinished = false;
+  var interviewReconnects = 0;
   var interviewRetryBusy = false;
   var FEED_PRESET_KEY = "humanchat.feedPreset";
   var FEED_PRESETS = [
@@ -339,6 +341,8 @@
       var data;
       try { data = JSON.parse(ev.data); } catch (e) { return; }
       if (data.type === "question") {
+        interviewFinished = false;
+        interviewReconnects = 0;
         var keepAnswer = interviewQuestionIndex === data.index ? el("interview-answer").value : "";
         interviewQuestionIndex = data.index;
         var step = el("interview-step") || document.querySelector('[data-testid="interview-step"]');
@@ -368,6 +372,7 @@
           dot.classList.add(data.state);
         }
       } else if (data.type === "done") {
+        interviewFinished = true;
         stopInterviewTimer();
         if (data.admitted) {
           setMsg("interview-status", "You are in.");
@@ -402,7 +407,15 @@
         if (retry) retry.hidden = false;
         return;
       }
+      if (interviewFinished) return;
       if (q && q.textContent && q.textContent !== "Get ready.") {
+        interviewReconnects += 1;
+        if (interviewReconnects > 2) {
+          setMsg("interview-status", "Connection lost. Try again.", true);
+          var retryLost = el("interview-retry");
+          if (retryLost) retryLost.hidden = false;
+          return;
+        }
         setMsg("interview-status", "Connection lost. Reconnecting...", true);
         connectInterview();
       }
@@ -415,6 +428,8 @@
     updateInterviewProgress(0);
     updateInterviewCount();
     el("interview-question").textContent = "Get ready.";
+    interviewFinished = false;
+    interviewReconnects = 0;
     el("interview-answer").value = "";
     interviewPrev = "";
     interviewQuestionIndex = -1;
