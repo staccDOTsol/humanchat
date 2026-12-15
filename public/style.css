@@ -181,6 +181,18 @@ p { margin: 0; }
   border-left: 2px solid rgba(142, 240, 176, 0.24);
   padding-left: 12px;
 }
+.web-proxy-note a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 2px;
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  touch-action: manipulation;
+}
+.web-proxy-note a:hover { color: var(--accent-strong); }
 .landing-foot {
   display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
   color: var(--faint); font-size: 0.78rem; letter-spacing: 0.02em;
@@ -556,7 +568,7 @@ label { font-size: 0.82rem; color: var(--muted); font-weight: 600; }
 .head-right { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
 .hamburger {
   display: inline-flex; flex-direction: column; justify-content: center; align-items: center; gap: 4px;
-  width: 40px; height: 40px; padding: 0;
+  width: 44px; height: 44px; min-width: 44px; min-height: 44px; padding: 0;
   border-radius: 12px; border: 1px solid var(--line);
   background: rgba(255, 255, 255, 0.035); color: var(--muted);
   cursor: pointer;
@@ -578,11 +590,12 @@ label { font-size: 0.82rem; color: var(--muted); font-weight: 600; }
 .advanced-row {
   display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
   padding: 7px 0; border-bottom: 1px solid var(--line);
+  min-width: 0;
 }
 .advanced-row:last-child { border-bottom: 0; }
-.advanced-label { color: var(--muted); font-weight: 600; flex: 0 0 auto; }
-.advanced-value { color: var(--text); text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-.advanced-value.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.74rem; }
+.advanced-label { color: var(--muted); font-weight: 600; flex: 0 0 auto; min-width: 0; }
+.advanced-value { color: var(--text); text-align: right; overflow-wrap: anywhere; word-break: break-word; min-width: 0; font-variant-numeric: tabular-nums; }
+.advanced-value.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.74rem; overflow-wrap: anywhere; word-break: break-all; }
 .advanced-slashes { display: flex; flex-direction: column; gap: 3px; align-items: flex-end; }
 .advanced-note { color: var(--muted); font-size: 0.8rem; }
 
@@ -781,3 +794,17 @@ label { font-size: 0.82rem; color: var(--muted); font-weight: 600; }
 }
 .why-vouch[open] summary::after { content: "–"; }
 .why-vouch .honest-note { margin-top: 8px; }
+
+@media (max-width: 420px) {
+  .advanced-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+  .advanced-value,
+  .advanced-slashes {
+    text-align: left;
+    align-items: flex-start;
+    width: 100%;
+  }
+}
