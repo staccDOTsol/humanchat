@@ -674,10 +674,10 @@ export class Ledger implements DurableObject {
       if (ws === server) continue;
       const other = ws.deserializeAttachment() as WsAttachment | null;
       if (other && other.humanId === att.humanId && other.mode === mode) {
+        // A second interview socket must not kick the one the person is typing on.
+        // Closing it left Send answer doing nothing, because the page ignored that close.
         if (mode === "chat") {
           safeSend(ws, { type: "error", code: "replaced" });
-          closeWs(ws, 4000, "replaced");
-        } else {
           closeWs(ws, 4000, "replaced");
         }
       }

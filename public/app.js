@@ -339,6 +339,7 @@
       var data;
       try { data = JSON.parse(ev.data); } catch (e) { return; }
       if (data.type === "question") {
+        var keepAnswer = interviewQuestionIndex === data.index ? el("interview-answer").value : "";
         interviewQuestionIndex = data.index;
         var step = el("interview-step") || document.querySelector('[data-testid="interview-step"]');
         if (step) step.textContent = String(data.index + 1) + " / 3";
@@ -347,6 +348,11 @@
         setMsg("interview-status", "Type your answer.");
         el("interview-retry").hidden = true;
         resetInterviewEditor();
+        if (keepAnswer) {
+          el("interview-answer").value = keepAnswer;
+          interviewPrev = keepAnswer;
+          updateInterviewCount();
+        }
         startInterviewTimer();
         try { el("interview-answer").focus({ preventScroll: true }); } catch (e) {}
       } else if (data.type === "scoring") {
@@ -394,6 +400,11 @@
         setMsg("interview-status", "Could not start. Try again.", true);
         var retry = el("interview-retry");
         if (retry) retry.hidden = false;
+        return;
+      }
+      if (q && q.textContent && q.textContent !== "Get ready.") {
+        setMsg("interview-status", "Connection lost. Reconnecting...", true);
+        connectInterview();
       }
     };
     ws.onerror = function () {};
@@ -404,6 +415,9 @@
     updateInterviewProgress(0);
     updateInterviewCount();
     el("interview-question").textContent = "Get ready.";
+    el("interview-answer").value = "";
+    interviewPrev = "";
+    interviewQuestionIndex = -1;
     el("interview-answer").disabled = true;
     el("interview-send").disabled = true;
     el("interview-retry").hidden = true;
@@ -1454,7 +1468,11 @@
       }
     });
     el("interview-send").addEventListener("click", function () {
-      if (!interviewWs || interviewWs.readyState !== 1) return;
+      if (!interviewWs || interviewWs.readyState !== 1) {
+        setMsg("interview-status", "Connection lost. Reconnecting...", true);
+        connectInterview();
+        return;
+      }
       var text = el("interview-answer").value;
       if (!text.trim()) {
         setMsg("interview-status", "Type an answer first.", true);
@@ -1590,6 +1608,10 @@
   function boot() {
     wireEvents();
     var path = location.pathname;
+    if (path === "/v/interview" || path === "/v/interview/") {
+      location.replace("/interview");
+      return;
+    }
     if (path.indexOf("/v/") === 0) {
       joinCode = decodeURIComponent(path.slice(3)).trim();
       show("join");
