@@ -357,6 +357,22 @@ export class Store {
         }
       }
 
+      // People who previously shared a room with the removed human consumed their messages.
+      const consumers = this.db.all<{ human_id: string }>(
+        `SELECT DISTINCT m2.human_id AS human_id
+         FROM messages m1
+         JOIN messages m2 ON m2.room = m1.room
+         WHERE m1.human_id = ? AND m2.human_id != ?`,
+        humanId, humanId,
+      );
+      for (const c of consumers) {
+        const row = this.human(c.human_id);
+        if (row && row.status !== "removed") touch(c.human_id);
+      }
+      // People this human vouched for trusted through that vouch.
+      const vouched = this.db.all<{ id: string }>("SELECT id FROM humans WHERE voucher_id = ? AND status != 'removed'", humanId);
+      for (const v of vouched) touch(v.id);
+
       let ancestorId = h.voucher_id;
       const visited = new Set<string>();
       while (ancestorId && !visited.has(ancestorId)) {

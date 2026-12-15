@@ -87,6 +87,9 @@ final class HumanChatUITests: XCTestCase {
         let button = app.buttons["landing-login-btn"]
         XCTAssertTrue(button.exists)
         XCTAssertEqual(button.label, "Sign in with a passkey")
+        let proxyNote = app.staticTexts["ios-proxy-note"]
+        XCTAssertTrue(proxyNote.exists, "landing screen is missing the proxy warning")
+        XCTAssertEqual(proxyNote.label, "This website is a proxy, not ideal, convenience only. If you care, download the app.")
         attach("landing")
 
         let labels = app.staticTexts.allElementsBoundByIndex.map(\.label)
