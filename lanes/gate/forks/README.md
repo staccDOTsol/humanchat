@@ -31,3 +31,15 @@ A JSON array of `{commitment, created, status}` objects, or an object with key `
 ```bash
 cd forks && python3 -m unittest test_build_forks.py
 ```
+
+## Transport
+
+`fork_transport.py` packages a manifest with qwencoin `tools/blob_transport.py` (`host_local_file`, Tor-private BitTorrent).
+
+humanchat stays on Tor and refuses the clearnet fallback. If local Tor SOCKS5h on `127.0.0.1:9050` is not ready, packaging is refused. Clearnet webseeds are not written into the magnet.
+
+iOS cannot run Tor. `--platform ios` records the website warning: "This website is a proxy, not ideal, convenience only. If you care, download the app."
+
+```bash
+python3 lanes/gate/forks/fork_transport.py --manifest lanes/gate/forks/manifest.sample.json --out-dir /tmp/fork-transport-out
+```
