@@ -22,6 +22,11 @@ struct LandingView: View {
                 .tint(Theme.accent)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("ios-proxy-note")
+            Text("A passkey proves a device and its owner's check, not a unique person.")
+                .font(.footnote)
+                .foregroundStyle(Theme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("landing-passkey-note")
             PrimaryButton(title: "Sign in with a passkey") {
                 model.show(.login)
             }

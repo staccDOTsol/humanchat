@@ -9,6 +9,7 @@ enum Screen: Equatable {
     case interview
     case dispute
     case chat
+    case feed
     case doors
     case gone
 }

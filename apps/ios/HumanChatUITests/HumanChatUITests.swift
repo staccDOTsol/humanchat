@@ -3,7 +3,7 @@ import XCTest
 /// End-to-end UI tests driven against `Tools/mock-server.mjs` (start it before running this target).
 @MainActor
 final class HumanChatUITests: XCTestCase {
-    private let mockBase = "http://127.0.0.1:8791"
+    private let mockBase = ProcessInfo.processInfo.environment["HUMANCHAT_MOCK_BASE"] ?? "http://127.0.0.1:8791"
     private let forbidden = ["chain", "coin", "wallet", "mining", "miner", "token", "crypto", "hash", "block", "fork", "sol", "usdc", "gas", "balance", "$", "price"]
 
     override func setUpWithError() throws {
@@ -90,6 +90,9 @@ final class HumanChatUITests: XCTestCase {
         let proxyNote = app.staticTexts["ios-proxy-note"]
         XCTAssertTrue(proxyNote.exists, "landing screen is missing the proxy warning")
         XCTAssertEqual(proxyNote.label, "This website is a proxy, not ideal, convenience only. If you care, download the app.")
+        let passkeyNote = app.staticTexts["landing-passkey-note"]
+        XCTAssertTrue(passkeyNote.exists, "landing screen is missing the passkey note")
+        XCTAssertEqual(passkeyNote.label, "A passkey proves a device and its owner's check, not a unique person.")
         attach("landing")
 
         let labels = app.staticTexts.allElementsBoundByIndex.map(\.label)
@@ -272,6 +275,113 @@ final class HumanChatUITests: XCTestCase {
                 XCTAssertFalse(lower.contains(word), "doors screen contains '\(word)' in '\(label)'")
             }
         }
+    }
+
+    func testInviteUsesPowerAndRankVisible() {
+        let app = launch(token: "proven")
+        let name = app.staticTexts["chat-name"]
+        XCTAssertTrue(name.waitForExistence(timeout: 20))
+        waitForLabel(name, "Calm Otter 123")
+        XCTAssertEqual(app.staticTexts["chat-standing"].label, "25")
+        XCTAssertEqual(app.staticTexts["chat-power"].label, "1")
+        XCTAssertEqual(app.staticTexts["chat-rank"].label, "#3 of 128")
+        attach("chat-power-rank")
+
+        let uses = app.textFields["invite-uses"]
+        XCTAssertTrue(uses.waitForExistence(timeout: 5))
+        XCTAssertEqual(uses.value as? String, "1")
+        uses.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)).tap()
+        uses.typeText(XCUIKeyboardKey.delete.rawValue)
+        uses.typeText(XCUIKeyboardKey.delete.rawValue)
+        uses.typeText("3")
+        app.buttons["chat-vouch-btn"].tap()
+
+        let link = app.staticTexts["chat-vouch-link"]
+        XCTAssertTrue(link.waitForExistence(timeout: 10))
+        let usesLabel = app.staticTexts["chat-vouch-uses"]
+        XCTAssertTrue(usesLabel.waitForExistence(timeout: 5))
+        XCTAssertEqual(usesLabel.label, "Good for 3 uses")
+        attach("invite-uses")
+    }
+
+    func testFeedPostReplyRepostQuote() {
+        let app = launch(token: "proven")
+        let name = app.staticTexts["chat-name"]
+        XCTAssertTrue(name.waitForExistence(timeout: 20))
+        waitForLabel(name, "Calm Otter 123")
+        app.buttons["open-feed"].tap()
+
+        let field = app.textViews["feed-text"]
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["hello from the feed"].waitForExistence(timeout: 10))
+        attach("feed-seeded")
+
+        field.tap()
+        field.typeText("ui feed post")
+        let postButton = app.buttons["feed-post"]
+        XCTAssertTrue(postButton.waitForExistence(timeout: 5))
+        postButton.tap()
+        XCTAssertTrue(app.staticTexts["ui feed post"].waitForExistence(timeout: 10))
+
+        // New top-level post is id 5 against the deterministic mock seed.
+        app.staticTexts["feed-title"].tap()
+        let replyButton = app.buttons["post-reply-5"]
+        XCTAssertTrue(replyButton.waitForExistence(timeout: 10))
+        replyButton.tap()
+        let replyField = app.textFields["post-reply-input-5"]
+        XCTAssertTrue(replyField.waitForExistence(timeout: 5))
+        replyField.tap()
+        replyField.typeText("ui reply")
+        let replySend = app.buttons["post-reply-send-5"]
+        XCTAssertTrue(replySend.waitForExistence(timeout: 5))
+        replySend.tap()
+        XCTAssertTrue(app.staticTexts["ui reply"].waitForExistence(timeout: 10))
+
+        app.staticTexts["feed-title"].tap()
+        let repostButton = app.buttons["post-repost-5"]
+        XCTAssertTrue(repostButton.waitForExistence(timeout: 10))
+        repostButton.tap()
+        XCTAssertTrue(app.staticTexts["Calm Otter 123 reposted"].waitForExistence(timeout: 10))
+        attach("feed-repost")
+
+        let quoteButton = app.buttons["post-quote-7"]
+        XCTAssertTrue(quoteButton.waitForExistence(timeout: 10))
+        quoteButton.tap()
+        XCTAssertTrue(app.buttons["feed-quote-cancel"].waitForExistence(timeout: 5))
+        let composer = app.textViews["feed-text"]
+        composer.tap()
+        composer.typeText("ui quote")
+        app.buttons["feed-post"].tap()
+        XCTAssertTrue(app.staticTexts["ui quote"].waitForExistence(timeout: 10))
+        attach("feed-quote")
+
+        app.buttons["feed-back"].tap()
+        XCTAssertTrue(app.staticTexts["chat-name"].waitForExistence(timeout: 10))
+    }
+
+    func testAdvancedForkShowsValueNotNoneYet() {
+        let app = launch(token: "proven")
+        let name = app.staticTexts["chat-name"]
+        XCTAssertTrue(name.waitForExistence(timeout: 20))
+        waitForLabel(name, "Calm Otter 123")
+
+        let toggle = app.buttons["advanced-toggle"]
+        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+        toggle.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["advanced-panel"].waitForExistence(timeout: 5))
+
+        let fork = app.staticTexts["advanced-fork"]
+        XCTAssertTrue(fork.waitForExistence(timeout: 10))
+        let hasCommitment = NSPredicate(format: "label CONTAINS %@", "active")
+        let exp = expectation(for: hasCommitment, evaluatedWith: fork)
+        XCTAssertEqual(XCTWaiter().wait(for: [exp], timeout: 10), .completed, "fork label was '\(fork.label)'")
+        XCTAssertFalse(fork.label.isEmpty)
+        XCTAssertFalse(fork.label.lowercased().contains("none yet"))
+        XCTAssertTrue(app.staticTexts["Fork"].exists)
+        XCTAssertTrue(app.staticTexts["Balance"].exists)
+        XCTAssertTrue(app.staticTexts["Vouches"].exists)
+        XCTAssertTrue(app.staticTexts["Slashes"].exists)
+        attach("advanced-panel")
     }
 
     // MARK: - Interview and dispute

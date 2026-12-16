@@ -561,4 +561,110 @@ final class ChatViewModelTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 60_000_000)
         XCTAssertEqual(h.recorder.sockets.count, 1)
     }
+
+    // MARK: - Invite uses, power, rank, advanced
+
+    func testMakeInviteSendsChosenUsesClampedAndShowsLabel() async {
+        let human = makeHuman(status: .proven, standing: 25)
+        let h = makeChat(human: human)
+        await h.vm.start()
+        h.recorder.sockets[0].emit(readyFrame(human: human))
+        XCTAssertEqual(h.vm.inviteUsesLabel, "Good for 1 use")
+
+        h.vm.inviteUsesText = "3"
+        h.api.vouchResult = .success(VouchResult(code: "abc", path: "/v/abc", expiresAt: 42, uses: 3, power: 0))
+        h.vm.makeInvite()
+        let done = await waitUntil { h.vm.inviteLink == "https://humanchat.fyi/v/abc" }
+        XCTAssertTrue(done)
+        XCTAssertEqual(h.api.vouchUsesCalls, [3])
+        XCTAssertEqual(h.vm.inviteLinkUses, 3)
+        XCTAssertEqual(h.vm.inviteUsesLabel, "Good for 3 uses")
+
+        h.vm.inviteUsesText = "0"
+        XCTAssertEqual(h.vm.inviteUses, 1)
+        h.vm.inviteUsesText = "-5"
+        XCTAssertEqual(h.vm.inviteUses, 1)
+        h.vm.inviteUsesText = ""
+        XCTAssertEqual(h.vm.inviteUses, 1)
+        h.vm.inviteUsesText = "1000001"
+        XCTAssertEqual(h.vm.inviteUses, 1_000_000)
+        h.vm.inviteUsesText = "1"
+        XCTAssertEqual(h.vm.inviteUses, 1)
+
+        h.vm.inviteUsesText = "1000000"
+        h.api.vouchResult = .success(VouchResult(code: "big", path: "/v/big", expiresAt: 42, uses: 1_000_000, power: 0))
+        h.vm.makeInvite()
+        let second = await waitUntil { h.api.vouchUsesCalls.count == 2 }
+        XCTAssertTrue(second)
+        XCTAssertEqual(h.api.vouchUsesCalls.last, 1_000_000)
+        XCTAssertEqual(h.vm.inviteLinkUses, 1_000_000)
+        XCTAssertEqual(h.vm.inviteUsesLabel, "Good for 1000000 uses")
+    }
+
+    func testPowerAndRankUseServerValuesWithFallback() async {
+        let serverHuman = makeHuman(status: .proven, standing: 25, power: 4, vouchStake: 25, rank: 3, players: 128)
+        let h = makeChat(human: serverHuman)
+        await h.vm.start()
+        XCTAssertEqual(h.vm.power, 4)
+        XCTAssertEqual(h.vm.rankText, "#3 of 128")
+        h.recorder.sockets[0].emit(readyFrame(human: serverHuman))
+        XCTAssertEqual(h.vm.power, 4)
+        XCTAssertEqual(h.vm.rankText, "#3 of 128")
+
+        let fallbackHuman = makeHuman(status: .proven, standing: 60)
+        let f = makeChat(human: fallbackHuman)
+        await f.vm.start()
+        XCTAssertEqual(f.vm.power, 2)
+        XCTAssertNil(f.vm.rankText)
+    }
+
+    func testPollingRefreshesStandingPowerAndRank() async {
+        let api = FakeAPI()
+        api.meResult = .success(makeHuman(status: .proven, standing: 25, power: 1, rank: 3, players: 128))
+        let model = AppModel(api: api, passkeys: FakePasskeys())
+        let recorder = SocketRecorder()
+        let vm = ChatViewModel(
+            model: model,
+            socketFactory: recorder.factory(),
+            reconnectDelayNs: 0,
+            pollIntervalNs: 20_000_000
+        )
+        await vm.start()
+        defer { vm.leave() }
+        api.meResult = .success(makeHuman(status: .proven, standing: 50, power: 2, rank: 2, players: 130))
+        let done = await waitUntil(timeout: 2.0) {
+            vm.standing == 50 && vm.power == 2 && vm.rankText == "#2 of 130"
+        }
+        XCTAssertTrue(done)
+    }
+
+    func testAdvancedLoadRefetchesProvenNullForkOnceAndNeverNoneYet() async {
+        let h = makeChat(human: makeHuman(status: .proven))
+        h.api.advancedResults = [
+            .success(AdvancedInfo(fork: nil, humanStatus: .proven)),
+            .success(AdvancedInfo(
+                fork: ForkInfo(commitment: "abc123", status: "active"),
+                humanStatus: .proven
+            )),
+        ]
+        await h.vm.loadAdvanced()
+        XCTAssertEqual(h.api.calls.filter { $0 == "advanced" }.count, 2)
+        XCTAssertEqual(h.vm.advancedForkText, "active abc123")
+        XCTAssertFalse(h.vm.advancedForkText.lowercased().contains("none yet"))
+
+        let once = makeChat(human: makeHuman(status: .proven))
+        once.api.advancedResults = [
+            .success(AdvancedInfo(fork: nil, humanStatus: .proven)),
+            .success(AdvancedInfo(fork: nil, humanStatus: .proven)),
+        ]
+        await once.vm.loadAdvanced()
+        XCTAssertEqual(once.api.calls.filter { $0 == "advanced" }.count, 2)
+        XCTAssertEqual(once.vm.advancedForkText, "Minted")
+        XCTAssertFalse(once.vm.advancedForkText.lowercased().contains("none yet"))
+
+        let probation = makeChat(human: makeHuman(status: .probation))
+        probation.api.advancedResult = .success(AdvancedInfo(fork: nil, humanStatus: .probation))
+        await probation.vm.loadAdvanced()
+        XCTAssertEqual(probation.vm.advancedForkText, "Minted when proven")
+    }
 }

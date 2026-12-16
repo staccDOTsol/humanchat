@@ -323,4 +323,78 @@ final class APIClientTests: XCTestCase {
         store.token = nil
         XCTAssertNil(store.token)
     }
+
+    func testVouchSendsUsesAndParsesUsesAndPower() async throws {
+        MockURLProtocol.handler = { _, _ in
+            jsonResponse(200, body: #"{"ok":true,"code":"c0de","path":"/v/c0de","expiresAt":1767312000000,"uses":3,"power":2}"#)
+        }
+        let (client, _) = makeClient(token: "abc")
+        let result = try await client.vouch(uses: 3)
+        XCTAssertEqual(result, VouchResult(code: "c0de", path: "/v/c0de", expiresAt: 1767312000000, uses: 3, power: 2))
+        let body = try requestBody()
+        XCTAssertEqual(body["uses"] as? Int, 3)
+    }
+
+    func testMeDecodesPowerRankAndStake() async throws {
+        MockURLProtocol.handler = { _, _ in
+            let human = #"{"id":"h1","name":"Calm Otter 123","nameEdited":false,"status":"proven","standing":25,"freshUntil":9999999999000,"fresh":true,"presaleHeld":false,"frozen":false,"power":4,"vouchStake":25,"rank":3,"players":128}"#
+            return jsonResponse(200, body: "{\"ok\":true,\"human\":\(human)}")
+        }
+        let (client, _) = makeClient(token: "abc")
+        let human = try await client.me()
+        XCTAssertEqual(human.power, 4)
+        XCTAssertEqual(human.vouchStake, 25)
+        XCTAssertEqual(human.rank, 3)
+        XCTAssertEqual(human.players, 128)
+    }
+
+    func testFeedGetAndPost() async throws {
+        MockURLProtocol.handler = { request, _ in
+            if request.httpMethod == "GET" {
+                let posts = #"[{"id":1,"author":"u1","name":"Brave Fox 321","text":"hi","at":1767225300000,"parts":[{"mime":"text/plain","content":"hi"}],"repostCount":0}]"#
+                return jsonResponse(200, body: "{\"ok\":true,\"posts\":\(posts)}")
+            }
+            return jsonResponse(200, body: #"{"ok":true,"post":{"id":2,"author":"h1","name":"Calm Otter 123","parts":[{"mime":"text/plain","content":"hello"}],"parentId":1}}"#)
+        }
+        let (client, _) = makeClient(token: "abc")
+        let posts = try await client.feed()
+        XCTAssertEqual(posts.count, 1)
+        XCTAssertEqual(posts[0].id, 1)
+        XCTAssertEqual(posts[0].parts?.first?.content, "hi")
+
+        let created = try await client.postFeed(
+            text: "hello",
+            parts: [PostPart(mime: "text/plain", content: "hello")],
+            parentId: 1,
+            repostOf: nil,
+            quoteOf: nil
+        )
+        XCTAssertEqual(created.id, 2)
+        XCTAssertEqual(created.parentId, 1)
+        let request = try XCTUnwrap(MockURLProtocol.lastRequest)
+        XCTAssertEqual(request.url?.absoluteString, "https://humanchat.fyi/api/feed")
+        let body = try requestBody()
+        XCTAssertEqual(body["text"] as? String, "hello")
+        XCTAssertEqual(body["parentId"] as? Int, 1)
+        let parts = try XCTUnwrap(body["parts"] as? [[String: Any]])
+        XCTAssertEqual(parts.first?["mime"] as? String, "text/plain")
+        XCTAssertEqual(parts.first?["content"] as? String, "hello")
+    }
+
+    func testAdvancedGetParsesForkAndSummaries() async throws {
+        MockURLProtocol.handler = { _, _ in
+            jsonResponse(200, body: #"{"ok":true,"fork":{"commitment":"abcdef","status":"active"},"balance":120,"vouches":{"created":2,"used":1,"unused":1,"expired":0},"slashes":{"count":0,"rows":[]},"humanStatus":"proven"}"#)
+        }
+        let (client, _) = makeClient(token: "abc")
+        let info = try await client.advanced()
+        XCTAssertEqual(info.fork?.status, "active")
+        XCTAssertEqual(info.fork?.commitment, "abcdef")
+        XCTAssertEqual(info.balance, "120")
+        XCTAssertEqual(info.vouches.created, 2)
+        XCTAssertEqual(info.slashes.count, 0)
+        XCTAssertEqual(info.humanStatus, .proven)
+        let request = try XCTUnwrap(MockURLProtocol.lastRequest)
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertEqual(request.url?.path, "/api/advanced")
+    }
 }

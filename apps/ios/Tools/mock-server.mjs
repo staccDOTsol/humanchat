@@ -21,13 +21,14 @@ const HOST = "127.0.0.1";
 const EXPECTED_ORIGIN = process.env.ORIGIN || `http://${HOST}:${PORT}`;
 const NOW = Date.now();
 
+const VOUCH_STAKE = 25;
 const users = {
-  proven: { id: "u-proven", name: "Calm Otter 123", nameEdited: false, status: "proven", standing: 25, fresh: true, presaleHeld: false, frozen: false, activeInterviewId: null },
-  probation: { id: "u-probation", name: "Amber Fox 042", nameEdited: false, status: "probation", standing: 0, fresh: true, presaleHeld: false, frozen: false, activeInterviewId: null },
-  stale: { id: "u-stale", name: "Calm Otter 123", nameEdited: false, status: "proven", standing: 25, fresh: false, presaleHeld: false, frozen: false, activeInterviewId: null },
-  applicant: { id: "u-applicant", name: "Quiet Heron 210", nameEdited: false, status: "applicant", standing: 0, fresh: true, presaleHeld: false, frozen: false, activeInterviewId: "iv-1" },
-  "interview-busy": { id: "u-busy", name: "Quiet Heron 210", nameEdited: false, status: "applicant", standing: 0, fresh: true, presaleHeld: false, frozen: false, activeInterviewId: "iv-b1", busy: true, busyAttempts: 0 },
-  disputed: { id: "u-disputed", name: "Steady Finch 305", nameEdited: false, status: "disputed", standing: 12, fresh: true, presaleHeld: false, frozen: false, activeInterviewId: "iv-d1", disputeDeadlineAt: NOW + 86400000 },
+  proven: { id: "u-proven", name: "Calm Otter 123", nameEdited: false, status: "proven", standing: 25, fresh: true, presaleHeld: false, frozen: false, activeInterviewId: null, rank: 3, players: 128, vouchesCreated: 1, vouchesUsed: 0, vouchesUnused: 1, vouchesExpired: 0, slashesCount: 0 },
+  probation: { id: "u-probation", name: "Amber Fox 042", nameEdited: false, status: "probation", standing: 0, fresh: true, presaleHeld: false, frozen: false, activeInterviewId: null, vouchesCreated: 0, vouchesUsed: 0, vouchesUnused: 0, vouchesExpired: 0, slashesCount: 0 },
+  stale: { id: "u-stale", name: "Calm Otter 123", nameEdited: false, status: "proven", standing: 25, fresh: false, presaleHeld: false, frozen: false, activeInterviewId: null, rank: 3, players: 128, vouchesCreated: 1, vouchesUsed: 0, vouchesUnused: 1, vouchesExpired: 0, slashesCount: 0 },
+  applicant: { id: "u-applicant", name: "Quiet Heron 210", nameEdited: false, status: "applicant", standing: 0, fresh: true, presaleHeld: false, frozen: false, activeInterviewId: "iv-1", vouchesCreated: 0, vouchesUsed: 0, vouchesUnused: 0, vouchesExpired: 0, slashesCount: 0 },
+  "interview-busy": { id: "u-busy", name: "Quiet Heron 210", nameEdited: false, status: "applicant", standing: 0, fresh: true, presaleHeld: false, frozen: false, activeInterviewId: "iv-b1", busy: true, busyAttempts: 0, vouchesCreated: 0, vouchesUsed: 0, vouchesUnused: 0, vouchesExpired: 0, slashesCount: 0 },
+  disputed: { id: "u-disputed", name: "Steady Finch 305", nameEdited: false, status: "disputed", standing: 12, fresh: true, presaleHeld: false, frozen: false, activeInterviewId: "iv-d1", disputeDeadlineAt: NOW + 86400000, rank: 4, players: 128, vouchesCreated: 0, vouchesUsed: 0, vouchesUnused: 0, vouchesExpired: 0, slashesCount: 0 },
 };
 
 const initialUsers = JSON.parse(JSON.stringify(users));
@@ -42,6 +43,107 @@ const flags = new Set();
 const log = { wsUpgrades: [], api: [], violations: [] };
 const QUESTIONS = ["What did you eat today?", "What did you do this morning?", "What would you cook for a friend?"];
 
+const FEED_PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAGUlEQVR4nGPwutfwnxLMMGrAqAGjBgwXAwCsTqcf4foJkAAAAABJRU5ErkJggg==";
+const FEED_UNKNOWN_BASE64 = Buffer.from("unknown mime payload", "utf8").toString("base64");
+const seedFeed = [
+  {
+    id: 1,
+    author: "u-feed-text",
+    name: "Brave Fox 321",
+    text: "hello from the feed",
+    at: NOW - 30000,
+    parentId: null,
+    parts: [{ mime: "text/plain", content: "hello from the feed" }],
+  },
+  {
+    id: 2,
+    author: "u-feed-json",
+    name: "Bright Lark 808",
+    text: "",
+    at: NOW - 90000,
+    parentId: null,
+    parts: [{ mime: "application/json", content: '{"ok":true,"source":"feed","count":3}' }],
+  },
+  {
+    id: 3,
+    author: "u-feed-image",
+    name: "Calm Heron 512",
+    text: "",
+    at: NOW - 150000,
+    parentId: null,
+    parts: [{ mime: "image/png", content: FEED_PNG_BASE64 }],
+  },
+  {
+    id: 4,
+    author: "u-feed-unknown",
+    name: "Steady Finch 305",
+    text: "",
+    at: NOW - 210000,
+    parentId: null,
+    parts: [{ mime: "application/vnd.humanchat+sample", content: FEED_UNKNOWN_BASE64 }],
+  },
+];
+let feedPosts = [];
+let feedSeq = 4;
+
+function feedEmbed(post) {
+  return {
+    id: post.id,
+    author: post.author,
+    name: post.name,
+    text: post.text || "",
+    at: post.at,
+    parts: post.parts || [],
+  };
+}
+
+function serializeFeedPost(post, all = feedPosts) {
+  const out = {
+    id: post.id,
+    author: post.author,
+    name: post.name,
+    text: post.text || "",
+    at: post.at,
+    parts: post.parts || [],
+  };
+  if (post.parentId != null) out.parentId = post.parentId;
+  const replies = all
+    .filter((p) => p.parentId === post.id)
+    .sort((a, b) => a.at - b.at || a.id - b.id)
+    .map((reply) => serializeFeedPost(reply, all));
+  if (replies.length) out.replies = replies;
+  if (post.repostOf != null) {
+    out.repostOf = post.repostOf;
+    const original = all.find((p) => p.id === post.repostOf);
+    if (original) out.repost = feedEmbed(original);
+  }
+  if (post.quoteOf != null) {
+    out.quoteOf = post.quoteOf;
+    const original = all.find((p) => p.id === post.quoteOf);
+    if (original) out.quote = feedEmbed(original);
+  }
+  out.repostCount = all.filter((p) => p.repostOf === post.id).length;
+  return out;
+}
+
+function listFeed() {
+  return feedPosts
+    .filter((p) => p.parentId == null)
+    .slice()
+    .sort((a, b) => b.at - a.at || b.id - a.id)
+    .map((post) => serializeFeedPost(post));
+}
+
+function resetFeed() {
+  feedPosts = seedFeed.map((post) => ({
+    ...post,
+    parts: post.parts.map((part) => ({ ...part })),
+  }));
+  feedSeq = 4;
+}
+
+resetFeed();
+
 function resetState() {
   for (const [token, snapshot] of Object.entries(initialUsers)) {
     for (const key of Object.keys(users[token])) delete users[token][key];
@@ -50,6 +152,7 @@ function resetState() {
   history.splice(0, history.length, ...seedHistory.map((m) => ({ ...m })));
   messageSeq = 2;
   flags.clear();
+  resetFeed();
   log.wsUpgrades.length = 0;
   log.api.length = 0;
   log.violations.length = 0;
@@ -71,15 +174,42 @@ function userFor(req) {
   return users.proven;
 }
 
+function powerOf(user) {
+  const stake = user.vouchStake || VOUCH_STAKE;
+  return Math.max(0, Math.floor((user.standing || 0) / stake));
+}
+
 function publicHuman(user) {
   const out = {
     id: user.id, name: user.name, nameEdited: user.nameEdited, status: user.status,
     standing: user.standing, freshUntil: user.fresh ? NOW + 1800000 : NOW - 1000,
     fresh: !!user.fresh, presaleHeld: !!user.presaleHeld, frozen: !!user.frozen,
+    power: powerOf(user), vouchStake: user.vouchStake || VOUCH_STAKE,
   };
+  if (typeof user.rank === "number") out.rank = user.rank;
+  if (typeof user.players === "number") out.players = user.players;
   if (user.activeInterviewId && (user.status === "applicant" || user.status === "disputed")) out.activeInterviewId = user.activeInterviewId;
   if (user.status === "disputed") out.disputeDeadlineAt = user.disputeDeadlineAt || NOW + 86400000;
   return out;
+}
+
+function advancedFor(user) {
+  const proven = user.status === "proven";
+  return {
+    ok: true,
+    fork: proven
+      ? { commitment: "9f2c4e7a1b3d5f60a8c2e4b6d8f0a2c4e6b8d0f2a4c6e8b0d2f4a6c8e0b2d4f6", status: "active" }
+      : null,
+    balance: Math.max(0, (user.standing || 0) * 10),
+    vouches: {
+      created: user.vouchesCreated || 0,
+      used: user.vouchesUsed || 0,
+      unused: user.vouchesUnused || 0,
+      expired: user.vouchesExpired || 0,
+    },
+    slashes: { count: user.slashesCount || 0, rows: [] },
+    humanStatus: user.status,
+  };
 }
 
 function sendJson(res, status, body, extraHeaders = {}) {
@@ -119,6 +249,18 @@ const server = http.createServer(async (req, res) => {
     const user = userFor(req);
     if (!user) return sendJson(res, 401, { ok: false, error: "auth" });
     return sendJson(res, 200, { ok: true, human: publicHuman(user) });
+  }
+
+  if (req.method === "GET" && path === "/api/advanced") {
+    const user = userFor(req);
+    if (!user) return sendJson(res, 401, { ok: false, error: "auth" });
+    return sendJson(res, 200, advancedFor(user));
+  }
+
+  if (req.method === "GET" && path === "/api/feed") {
+    const user = userFor(req);
+    if (!user) return sendJson(res, 401, { ok: false, error: "auth" });
+    return sendJson(res, 200, { ok: true, posts: listFeed() });
   }
 
   if (req.method === "POST" && path.startsWith("/api/")) {
@@ -162,11 +304,73 @@ const server = http.createServer(async (req, res) => {
           expiresAt: NOW + 60000,
         });
       }
-      case "/api/vouch":
+      case "/api/vouch": {
         if (user.status !== "proven") return sendJson(res, 403, { ok: false, error: "proven_only" });
         if (user.frozen) return sendJson(res, 403, { ok: false, error: "frozen" });
-        if (user.standing < 25) return sendJson(res, 403, { ok: false, error: "standing" });
-        return sendJson(res, 200, { ok: true, code: "demo-code", path: "/v/demo-code", expiresAt: NOW + 86400000 });
+        if (user.standing < VOUCH_STAKE) return sendJson(res, 403, { ok: false, error: "standing" });
+        let uses = typeof body.uses === "number" && Number.isFinite(body.uses) ? Math.trunc(body.uses) : 1;
+        uses = Math.min(1000000, Math.max(1, uses));
+        const stake = user.vouchStake || VOUCH_STAKE;
+        user.standing = Math.max(0, user.standing - stake * uses);
+        user.vouchesCreated = (user.vouchesCreated || 0) + 1;
+        user.vouchesUnused = (user.vouchesUnused || 0) + 1;
+        return sendJson(res, 200, {
+          ok: true,
+          code: "demo-code",
+          path: "/v/demo-code",
+          expiresAt: NOW + 86400000,
+          uses,
+          power: powerOf(user),
+        });
+      }
+      case "/api/feed": {
+        if (user.status !== "proven" && user.status !== "probation") {
+          return sendJson(res, 403, { ok: false, error: "not_allowed" });
+        }
+        const parts = [];
+        if (Array.isArray(body.parts)) {
+          for (const part of body.parts) {
+            if (!part || typeof part !== "object") continue;
+            const mime = typeof part.mime === "string" ? part.mime.trim() : "";
+            if (!mime) continue;
+            const content = typeof part.content === "string" ? part.content : "";
+            parts.push({ mime, content });
+          }
+        }
+        if (typeof body.text === "string" && body.text.length > 0) {
+          if (!parts.some((part) => part.mime === "text/plain")) {
+            parts.unshift({ mime: "text/plain", content: body.text });
+          }
+        }
+        const parentId = Number.isInteger(body.parentId) ? body.parentId : null;
+        const repostOf = Number.isInteger(body.repostOf) ? body.repostOf : null;
+        const quoteOf = Number.isInteger(body.quoteOf) ? body.quoteOf : null;
+        if (parentId != null && !feedPosts.some((post) => post.id === parentId)) {
+          return sendJson(res, 400, { ok: false, error: "not_found" });
+        }
+        if (repostOf != null && !feedPosts.some((post) => post.id === repostOf)) {
+          return sendJson(res, 400, { ok: false, error: "not_found" });
+        }
+        if (quoteOf != null && !feedPosts.some((post) => post.id === quoteOf)) {
+          return sendJson(res, 400, { ok: false, error: "not_found" });
+        }
+        if (parts.length === 0 && repostOf == null && quoteOf == null) {
+          return sendJson(res, 400, { ok: false, error: "empty" });
+        }
+        const post = {
+          id: ++feedSeq,
+          author: user.id,
+          name: user.name,
+          text: typeof body.text === "string" ? body.text : "",
+          at: Date.now(),
+          parentId,
+          repostOf,
+          quoteOf,
+          parts,
+        };
+        feedPosts.push(post);
+        return sendJson(res, 200, { ok: true, post: serializeFeedPost(post) });
+      }
       case "/api/name": {
         if (user.status !== "probation" && user.status !== "proven") return sendJson(res, 403, { ok: false, error: "not_allowed" });
         if (user.nameEdited) return sendJson(res, 409, { ok: false, error: "once" });
@@ -250,9 +454,16 @@ server.on("upgrade", (req, socket, head) => {
 function handleChat(ws, user) {
   const fresh = !!user.fresh;
   chatSockets.add(ws);
+  const you = {
+    id: user.id, name: user.name, status: user.status, standing: user.standing,
+    freshUntil: fresh ? NOW + 1800000 : NOW - 1000, fresh,
+    power: powerOf(user), vouchStake: user.vouchStake || VOUCH_STAKE,
+  };
+  if (typeof user.rank === "number") you.rank = user.rank;
+  if (typeof user.players === "number") you.players = user.players;
   safeSend(ws, {
     type: "ready", mode: "chat", room: "lounge",
-    you: { id: user.id, name: user.name, status: user.status, standing: user.standing, freshUntil: fresh ? NOW + 1800000 : NOW - 1000, fresh },
+    you,
     messages: history.slice(-200),
   });
   ws.on("message", (raw) => {

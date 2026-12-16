@@ -21,6 +21,7 @@ struct ChatView: View {
             if vm.nameRowVisible {
                 namePanel
             }
+            advancedSection
             messageList
             composer
             StatusText(message: vm.status, isBad: vm.statusBad)
@@ -50,22 +51,44 @@ struct ChatView: View {
                     .accessibilityIdentifier("chat-room")
             }
             Spacer(minLength: 8)
-            VStack(alignment: .trailing, spacing: 4) {
-                Text("\(vm.standing)")
-                    .font(Theme.score)
-                    .foregroundStyle(Theme.accent)
-                    .accessibilityIdentifier("chat-standing")
-                Text("STANDING")
-                    .font(Theme.scoreLabel)
-                    .tracking(0.96)
-                    .foregroundStyle(Theme.muted)
-                    .accessibilityHidden(true)
+            HStack(alignment: .top, spacing: 14) {
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text("\(vm.standing)")
+                        .font(Theme.score)
+                        .foregroundStyle(Theme.accent)
+                        .accessibilityIdentifier("chat-standing")
+                    if let rankText = vm.rankText {
+                        Text(rankText)
+                            .font(Theme.scoreLabel)
+                            .foregroundStyle(Theme.muted)
+                            .accessibilityIdentifier("chat-rank")
+                    } else {
+                        Text("RANKING")
+                            .font(Theme.scoreLabel)
+                            .tracking(0.96)
+                            .foregroundStyle(Theme.muted)
+                    }
+                }
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text("\(vm.power)")
+                        .font(Theme.score)
+                        .foregroundStyle(Theme.accent)
+                        .accessibilityIdentifier("chat-power")
+                    Text("POWER")
+                        .font(Theme.scoreLabel)
+                        .tracking(0.96)
+                        .foregroundStyle(Theme.muted)
+                }
             }
         }
     }
 
     private var actions: some View {
         FlowLayout(spacing: 8) {
+            SecondaryButton(title: "Feed", disabled: false) {
+                model.show(.feed)
+            }
+            .accessibilityIdentifier("open-feed")
             if vm.doorsVisible {
                 SecondaryButton(title: "Doors", disabled: false) {
                     model.show(.doors)
@@ -88,11 +111,26 @@ struct ChatView: View {
                 .frame(minHeight: 44)
                 .accessibilityIdentifier("chat-presale-state")
 
-            SecondaryButton(title: "Invite a friend", disabled: vm.vouchDisabled) {
-                vm.makeInvite()
+            HStack(spacing: 6) {
+                TextField("1", text: $vm.inviteUsesText)
+                    .keyboardType(.numberPad)
+                    .multilineTextAlignment(.center)
+                    .font(Theme.secondaryButton)
+                    .foregroundStyle(Theme.text)
+                    .tint(Theme.accent)
+                    .frame(width: 56)
+                    .frame(minHeight: 44)
+                    .background(Theme.panel)
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.radius))
+                    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.line, lineWidth: 1))
+                    .accessibilityLabel("Invite uses")
+                    .accessibilityIdentifier("invite-uses")
+                SecondaryButton(title: "Invite a friend", disabled: vm.vouchDisabled) {
+                    vm.makeInvite()
+                }
+                .accessibilityIdentifier("chat-vouch-btn")
+                .accessibilityHint(vm.vouchHint ?? "")
             }
-            .accessibilityIdentifier("chat-vouch-btn")
-            .accessibilityHint(vm.vouchHint ?? "")
 
             SecondaryButton(title: vm.nameEditTitle, disabled: vm.nameEditDisabled) {
                 vm.toggleNameRow()
@@ -122,6 +160,74 @@ struct ChatView: View {
                 .clipShape(RoundedRectangle(cornerRadius: Theme.radius))
                 .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.line, lineWidth: 1))
                 .accessibilityIdentifier("chat-vouch-link")
+            Text(vm.inviteUsesLabel)
+                .font(.footnote)
+                .foregroundStyle(Theme.muted)
+                .accessibilityIdentifier("chat-vouch-uses")
+        }
+    }
+
+    private var advancedSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            SecondaryButton(title: "Advanced", disabled: false) {
+                vm.toggleAdvanced()
+            }
+            .accessibilityIdentifier("advanced-toggle")
+            if vm.advancedOpen {
+                VStack(alignment: .leading, spacing: 8) {
+                    advancedRow(title: "Fork") {
+                        Text(vm.advancedForkText)
+                            .font(.system(size: 13, weight: .regular, design: .monospaced))
+                            .foregroundStyle(Theme.text)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityIdentifier("advanced-fork")
+                    }
+                    advancedRow(title: "Balance") {
+                        Text(vm.advanced?.balance ?? "—")
+                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(Theme.text)
+                            .lineLimit(1)
+                            .accessibilityIdentifier("advanced-balance")
+                    }
+                    advancedRow(title: "Vouches") {
+                        Text(vm.advancedVouchesText)
+                            .font(.system(size: 13))
+                            .foregroundStyle(Theme.text)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("advanced-vouches")
+                    }
+                    advancedRow(title: "Slashes") {
+                        Text("\(vm.advanced?.slashes.count ?? 0)")
+                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(Theme.text)
+                            .accessibilityIdentifier("advanced-slashes")
+                    }
+                    if let error = vm.advancedError {
+                        Text(error)
+                            .font(.footnote)
+                            .foregroundStyle(Theme.danger)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.panel)
+                .clipShape(RoundedRectangle(cornerRadius: Theme.radius))
+                .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.line, lineWidth: 1))
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("advanced-panel")
+            }
+        }
+    }
+
+    private func advancedRow<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.muted)
+                .frame(width: 64, alignment: .leading)
+            content()
         }
     }
 

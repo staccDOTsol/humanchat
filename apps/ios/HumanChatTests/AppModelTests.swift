@@ -91,4 +91,13 @@ final class AppModelTests: XCTestCase {
         model.show(.doors)
         XCTAssertEqual(model.screen, .doors)
     }
+
+    func testFeedScreenCanBeShownAndBackToChat() {
+        let model = AppModel(api: FakeAPI(), passkeys: FakePasskeys())
+        model.show(.chat)
+        model.show(.feed)
+        XCTAssertEqual(model.screen, .feed)
+        model.show(.chat)
+        XCTAssertEqual(model.screen, .chat)
+    }
 }

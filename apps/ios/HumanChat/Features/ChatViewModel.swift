@@ -21,29 +21,40 @@ final class ChatViewModel: ObservableObject {
     @Published private(set) var presaleBusy = false
     @Published private(set) var vouchBusy = false
     @Published private(set) var inviteLink: String?
+    @Published private(set) var inviteLinkUses = 1
+    @Published var inviteUsesText = "1"
     @Published var nameRowVisible = false
     @Published var newName = ""
     @Published private(set) var flaggedIds: Set<Int> = []
     @Published private(set) var flagBusyIds: Set<Int> = []
+    @Published var advancedOpen = false
+    @Published private(set) var advanced: AdvancedInfo?
+    @Published private(set) var advancedLoading = false
+    @Published private(set) var advancedError: String?
 
     let model: AppModel
     private let api: any HumanChatAPI
     private let socketFactory: SocketFactory
     private let reconnectDelayNs: UInt64
+    private let pollIntervalNs: UInt64
 
     private var socket: SocketConnection?
     private var leaving = false
     private var reconnectTask: Task<Void, Never>?
+    private var pollTask: Task<Void, Never>?
+    private var advancedRefetched = false
 
     init(
         model: AppModel,
         socketFactory: @escaping SocketFactory = { RealtimeSocket(request: $0) },
-        reconnectDelayNs: UInt64 = 1_500_000_000
+        reconnectDelayNs: UInt64 = 1_500_000_000,
+        pollIntervalNs: UInt64 = 15_000_000_000
     ) {
         self.model = model
         self.api = model.api
         self.socketFactory = socketFactory
         self.reconnectDelayNs = reconnectDelayNs
+        self.pollIntervalNs = pollIntervalNs
     }
 
     // MARK: - Derived button state (applyProfile in the web app)
@@ -66,6 +77,48 @@ final class ChatViewModel: ObservableObject {
     var canFlag: Bool { me?.status == .proven }
     var doorsVisible: Bool { me?.status == .proven }
 
+    /// How many vouches this human can afford: server power when present, else standing / 25.
+    var power: Int {
+        if let human = me { return human.resolvedPower }
+        return max(0, standing / 25)
+    }
+
+    var rank: Int? { me?.rank }
+    var players: Int? { me?.players }
+
+    var rankText: String? {
+        guard let rank = me?.rank, let players = me?.players else { return nil }
+        return "#\(rank) of \(players)"
+    }
+
+    static func clampUses(_ value: Int) -> Int {
+        min(1_000_000, max(1, value))
+    }
+
+    var inviteUses: Int {
+        let trimmed = inviteUsesText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let value = Int(trimmed) { return Self.clampUses(value) }
+        if !trimmed.isEmpty, trimmed.allSatisfy({ $0.isNumber }) { return 1_000_000 }
+        return 1
+    }
+
+    var inviteUsesLabel: String {
+        let count = inviteLinkUses
+        return count == 1 ? "Good for 1 use" : "Good for \(count) uses"
+    }
+
+    var advancedForkText: String {
+        AdvancedCopy.forkText(
+            fork: advanced?.fork,
+            humanStatus: advanced?.humanStatus ?? me?.status
+        )
+    }
+
+    var advancedVouchesText: String {
+        guard let vouches = advanced?.vouches else { return "—" }
+        return AdvancedCopy.vouchesText(vouches)
+    }
+
     // MARK: - Lifecycle
 
     func start() async {
@@ -86,12 +139,18 @@ final class ChatViewModel: ObservableObject {
         }
         applyProfile(human)
         connect()
+        startPolling()
+        Task { [weak self] in
+            await self?.loadAdvanced()
+        }
     }
 
     func leave() {
         leaving = true
         reconnectTask?.cancel()
         reconnectTask = nil
+        pollTask?.cancel()
+        pollTask = nil
         socket?.cancel()
         socket = nil
     }
@@ -107,9 +166,55 @@ final class ChatViewModel: ObservableObject {
         do {
             let human = try await api.me()
             applyProfile(human)
+            model.me = human
             return human
         } catch {
             return nil
+        }
+    }
+
+    private func startPolling() {
+        pollTask?.cancel()
+        let interval = pollIntervalNs
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: interval)
+                guard !Task.isCancelled else { return }
+                guard let self else { return }
+                await self.refreshMe()
+            }
+        }
+    }
+
+    // MARK: - Advanced panel
+
+    func toggleAdvanced() {
+        advancedOpen.toggle()
+        if advancedOpen && advanced == nil && !advancedLoading {
+            Task { [weak self] in
+                await self?.loadAdvanced()
+            }
+        }
+    }
+
+    func loadAdvanced() async {
+        guard !advancedLoading else { return }
+        advancedLoading = true
+        advancedError = nil
+        do {
+            var info = try await api.advanced()
+            let status = info.humanStatus ?? me?.status
+            if info.fork == nil && status == .proven && !advancedRefetched {
+                advancedRefetched = true
+                if let again = try? await api.advanced() {
+                    info = again
+                }
+            }
+            advanced = info
+            advancedLoading = false
+        } catch {
+            advancedLoading = false
+            advancedError = ErrorCopy.message(for: error)
         }
     }
 
@@ -149,6 +254,10 @@ final class ChatViewModel: ObservableObject {
             if let you = frame.you {
                 name = you.name
                 standing = you.standing
+                if let power = you.power { me?.power = power }
+                if let stake = you.vouchStake { me?.vouchStake = stake }
+                if let rank = you.rank { me?.rank = rank }
+                if let players = you.players { me?.players = players }
             }
             inputEnabled = true
             sendEnabled = true
@@ -345,12 +454,16 @@ final class ChatViewModel: ObservableObject {
 
     func makeInvite() {
         guard !vouchBusy else { return }
+        let uses = inviteUses
+        inviteUsesText = String(uses)
         vouchBusy = true
         Task {
             do {
-                let result = try await api.vouch()
+                let result = try await api.vouch(uses: uses)
                 vouchBusy = false
                 inviteLink = api.origin + result.path
+                inviteLinkUses = max(1, result.uses)
+                if let power = result.power { me?.power = power }
                 setStatus("Invite ready.", bad: false)
                 await refreshMe()
             } catch {

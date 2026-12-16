@@ -18,6 +18,9 @@ final class InMemoryTokenStore: SessionTokenStore {
 final class KeychainSessionTokenStore: SessionTokenStore {
     private let service: String
     private let account: String
+    /// Used only when the process cannot reach the Keychain (for example an unsigned
+    /// simulator test host); a successful Keychain write/read always takes precedence.
+    private var memoryFallback: String?
 
     init(service: String = "fyi.humanchat.app.session", account: String = "session") {
         self.service = service
@@ -35,11 +38,13 @@ final class KeychainSessionTokenStore: SessionTokenStore {
             ]
             var item: CFTypeRef?
             let status = SecItemCopyMatching(query as CFDictionary, &item)
-            guard status == errSecSuccess,
-                  let data = item as? Data,
-                  let value = String(data: data, encoding: .utf8),
-                  !value.isEmpty else { return nil }
-            return value
+            if status == errSecSuccess,
+               let data = item as? Data,
+               let value = String(data: data, encoding: .utf8),
+               !value.isEmpty {
+                return value
+            }
+            return memoryFallback
         }
         set {
             let key: [String: Any] = [
@@ -48,11 +53,15 @@ final class KeychainSessionTokenStore: SessionTokenStore {
                 kSecAttrAccount as String: account,
             ]
             SecItemDelete(key as CFDictionary)
-            guard let value = newValue, !value.isEmpty, let data = value.data(using: .utf8) else { return }
+            guard let value = newValue, !value.isEmpty, let data = value.data(using: .utf8) else {
+                memoryFallback = nil
+                return
+            }
             var add = key
             add[kSecValueData as String] = data
             add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            SecItemAdd(add as CFDictionary, nil)
+            let status = SecItemAdd(add as CFDictionary, nil)
+            memoryFallback = status == errSecSuccess ? nil : value
         }
     }
 }

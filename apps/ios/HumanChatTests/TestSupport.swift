@@ -75,7 +75,11 @@ func makeHuman(
     fresh: Bool = true,
     presaleHeld: Bool = false,
     frozen: Bool = false,
-    activeInterviewId: String? = nil
+    activeInterviewId: String? = nil,
+    power: Int? = nil,
+    vouchStake: Int? = nil,
+    rank: Int? = nil,
+    players: Int? = nil
 ) -> Human {
     Human(
         id: id,
@@ -88,7 +92,11 @@ func makeHuman(
         presaleHeld: presaleHeld,
         frozen: frozen,
         activeInterviewId: activeInterviewId,
-        disputeDeadlineAt: nil
+        disputeDeadlineAt: nil,
+        power: power,
+        vouchStake: vouchStake,
+        rank: rank,
+        players: players
     )
 }
 
@@ -125,6 +133,14 @@ let sampleAssertionPayload = AuthenticationPayload(
 
 // MARK: - Fake API
 
+struct FeedPostCall: Equatable {
+    let text: String?
+    let parts: [PostPart]?
+    let parentId: Int?
+    let repostOf: Int?
+    let quoteOf: Int?
+}
+
 @MainActor
 final class FakeAPI: HumanChatAPI {
     var baseURL = URL(string: "https://humanchat.fyi")!
@@ -146,11 +162,17 @@ final class FakeAPI: HumanChatAPI {
     var presaleReserveResult: Result<Bool, Error> = .success(true)
     var presaleCancelResult: Result<Bool, Error> = .success(false)
     var ticketResult: Result<String, Error> = .failure(APIError(code: "server", status: 500))
+    var feedResult: Result<[Post], Error> = .success([])
+    var postFeedResult: Result<Post, Error> = .failure(APIError(code: "server", status: 500))
+    var advancedResult: Result<AdvancedInfo, Error> = .failure(APIError(code: "server", status: 500))
+    var advancedResults: [Result<AdvancedInfo, Error>] = []
     var logoutResult: Result<Void, Error> = .success(())
 
     private(set) var calls: [String] = []
     private(set) var flagTargets: [String] = []
     private(set) var ticketAudiences: [String] = []
+    private(set) var vouchUsesCalls: [Int] = []
+    private(set) var feedPostCalls: [FeedPostCall] = []
     private(set) var clearedSession = 0
 
     func me() async throws -> Human {
@@ -203,8 +225,9 @@ final class FakeAPI: HumanChatAPI {
         return try updateNameResult.get()
     }
 
-    func vouch() async throws -> VouchResult {
+    func vouch(uses: Int) async throws -> VouchResult {
         calls.append("vouch")
+        vouchUsesCalls.append(uses)
         return try vouchResult.get()
     }
 
@@ -228,6 +251,37 @@ final class FakeAPI: HumanChatAPI {
         calls.append("ticket")
         ticketAudiences.append(audience)
         return try ticketResult.get()
+    }
+
+    func feed() async throws -> [Post] {
+        calls.append("feed")
+        return try feedResult.get()
+    }
+
+    func postFeed(
+        text: String?,
+        parts: [PostPart]?,
+        parentId: Int?,
+        repostOf: Int?,
+        quoteOf: Int?
+    ) async throws -> Post {
+        calls.append("postFeed")
+        feedPostCalls.append(FeedPostCall(
+            text: text,
+            parts: parts,
+            parentId: parentId,
+            repostOf: repostOf,
+            quoteOf: quoteOf
+        ))
+        return try postFeedResult.get()
+    }
+
+    func advanced() async throws -> AdvancedInfo {
+        calls.append("advanced")
+        if !advancedResults.isEmpty {
+            return try advancedResults.removeFirst().get()
+        }
+        return try advancedResult.get()
     }
 
     func logout() async throws {

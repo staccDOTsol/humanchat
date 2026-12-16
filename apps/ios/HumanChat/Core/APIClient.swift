@@ -15,14 +15,30 @@ protocol HumanChatAPI: AnyObject {
     func interviewRetry() async throws -> String?
     func disputeStart() async throws -> String?
     func updateName(_ name: String) async throws -> String
-    func vouch() async throws -> VouchResult
+    func vouch(uses: Int) async throws -> VouchResult
     func flag(targetId: String) async throws
     func presaleReserve() async throws -> Bool
     func presaleCancel() async throws -> Bool
     func ticket(audience: String) async throws -> String
+    func feed() async throws -> [Post]
+    func postFeed(
+        text: String?,
+        parts: [PostPart]?,
+        parentId: Int?,
+        repostOf: Int?,
+        quoteOf: Int?
+    ) async throws -> Post
+    func advanced() async throws -> AdvancedInfo
     func logout() async throws
     func webSocketRequest(mode: String, interviewId: String?) throws -> URLRequest
     func clearSession()
+}
+
+extension HumanChatAPI {
+    /// Convenience for the common single-use invite.
+    func vouch() async throws -> VouchResult {
+        try await vouch(uses: 1)
+    }
 }
 
 /// Native client for the Worker. It sends the same headers a same-origin browser would
@@ -141,10 +157,51 @@ final class APIClient: HumanChatAPI {
         return saved
     }
 
-    func vouch() async throws -> VouchResult {
-        let res: VouchResponse = try await post("/api/vouch", body: EmptyBody())
+    func vouch(uses: Int) async throws -> VouchResult {
+        struct Body: Encodable { let uses: Int }
+        let clamped = min(1_000_000, max(1, uses))
+        let res: VouchResponse = try await post("/api/vouch", body: Body(uses: clamped))
         guard let code = res.code, let path = res.path else { throw APIError(code: res.error ?? "server", status: 200) }
-        return VouchResult(code: code, path: path, expiresAt: res.expiresAt ?? 0)
+        return VouchResult(
+            code: code,
+            path: path,
+            expiresAt: res.expiresAt ?? 0,
+            uses: res.uses ?? clamped,
+            power: res.power
+        )
+    }
+
+    func feed() async throws -> [Post] {
+        let (res, _): (FeedResponse, HTTPURLResponse) = try await send(FeedResponse.self, method: "GET", path: "/api/feed")
+        if res.ok == false { throw APIError(code: res.error ?? "server", status: 200) }
+        return res.posts ?? []
+    }
+
+    func postFeed(
+        text: String?,
+        parts: [PostPart]?,
+        parentId: Int?,
+        repostOf: Int?,
+        quoteOf: Int?
+    ) async throws -> Post {
+        struct Body: Encodable {
+            let text: String?
+            let parts: [PostPart]?
+            let parentId: Int?
+            let repostOf: Int?
+            let quoteOf: Int?
+        }
+        let body = Body(text: text, parts: parts, parentId: parentId, repostOf: repostOf, quoteOf: quoteOf)
+        let res: FeedPostResponse = try await post("/api/feed", body: body)
+        if res.ok == false { throw APIError(code: res.error ?? "server", status: 200) }
+        guard let post = res.post else { throw APIError(code: res.error ?? "server", status: 200) }
+        return post
+    }
+
+    func advanced() async throws -> AdvancedInfo {
+        let (res, _): (AdvancedResponse, HTTPURLResponse) = try await send(AdvancedResponse.self, method: "GET", path: "/api/advanced")
+        if res.ok == false { throw APIError(code: res.error ?? "server", status: 200) }
+        return res.info
     }
 
     func flag(targetId: String) async throws {
@@ -207,10 +264,36 @@ final class APIClient: HumanChatAPI {
     private struct FreshResponse: Decodable { let ok: Bool?; let freshUntil: Double?; let error: String? }
     private struct InterviewResponse: Decodable { let ok: Bool?; let interviewId: String?; let error: String? }
     private struct NameResponse: Decodable { let ok: Bool?; let name: String?; let error: String? }
-    private struct VouchResponse: Decodable { let ok: Bool?; let code: String?; let path: String?; let expiresAt: Double?; let error: String? }
+    private struct VouchResponse: Decodable {
+        let ok: Bool?
+        let code: String?
+        let path: String?
+        let expiresAt: Double?
+        let uses: Int?
+        let power: Int?
+        let error: String?
+    }
     private struct HeldResponse: Decodable { let ok: Bool?; let held: Bool?; let error: String? }
     private struct TicketResponse: Decodable { let ok: Bool?; let ticket: String?; let audience: String?; let expiresAt: Double?; let error: String? }
     private struct SimpleResponse: Decodable { let ok: Bool?; let error: String? }
+    private struct FeedResponse: Decodable { let ok: Bool?; let posts: [Post]?; let error: String? }
+    private struct FeedPostResponse: Decodable { let ok: Bool?; let post: Post?; let error: String? }
+    private struct AdvancedResponse: Decodable {
+        let ok: Bool?
+        let error: String?
+        let info: AdvancedInfo
+
+        private enum CodingKeys: String, CodingKey {
+            case ok, error
+        }
+
+        init(from decoder: Decoder) throws {
+            self.info = try AdvancedInfo(from: decoder)
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.ok = try? container.decode(Bool.self, forKey: .ok)
+            self.error = try? container.decode(String.self, forKey: .error)
+        }
+    }
 
     private func makeRequest(_ method: String, _ path: String, bodyData: Data?, authenticated: Bool) throws -> URLRequest {
         guard let url = URL(string: path, relativeTo: baseURL)?.absoluteURL else {
