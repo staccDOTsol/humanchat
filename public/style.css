@@ -1509,3 +1509,16 @@ summary:focus-visible,
     scroll-behavior: auto !important;
   }
 }
+
+.chat-rooms {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px 0;
+  flex-wrap: wrap;
+}
+.chat-rooms input {
+  flex: 1 1 140px;
+  min-width: 0;
+  min-height: 44px;
+}

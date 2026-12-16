@@ -220,6 +220,13 @@
         <button id="chat-name-edit" class="secondary" type="button" data-testid="chat-name-edit-btn">Edit name</button>
         <button id="chat-logout" class="secondary" type="button" data-testid="chat-logout-btn">Sign out</button>
       </div>
+      <div id="chat-rooms" class="chat-rooms" aria-label="Rooms">
+        <button id="chat-room-lounge" class="secondary" type="button" data-testid="chat-room-lounge">Lounge</button>
+        <label class="sr-only" for="chat-room-name">Room name</label>
+        <input id="chat-room-name" data-testid="chat-room-name" maxlength="32" placeholder="Room name" autocomplete="off" spellcheck="false">
+        <button id="chat-room-join" class="secondary" type="button" data-testid="chat-room-join">Open room</button>
+      </div>
+
       <div id="chat-vouch-row" class="inline-panel" hidden>
         <p class="honest-note">Inviting someone puts your standing behind them. If they turn out to be fake, you lose standing.</p>
         <label for="chat-vouch-link">Invite link</label>

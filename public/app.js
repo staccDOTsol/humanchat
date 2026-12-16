@@ -176,6 +176,7 @@
     if (code === "rate") return "Slow down a little.";
     if (code === "length") return "Keep it under 500.";
     if (code === "room_full") return "That room is full.";
+    if (code === "room") return "Use lowercase letters, numbers, or hyphens.";
     if (code === "once") return "Name can change once.";
     if (code === "invalid_name") return "Use two words and three digits.";
     if (code === "frozen") return "Invites are paused.";
@@ -772,6 +773,20 @@
       if (human.status === "proven") { showDoors(human); return; }
       showDoorsDenied();
     });
+  }
+
+
+  function joinRoom(room) {
+    room = String(room || "").trim().toLowerCase();
+    if (!/^[a-z0-9-]{1,32}$/.test(room)) {
+      setMsg("chat-msg", "Use lowercase letters, numbers, or hyphens.", true);
+      return;
+    }
+    if (!chatWs || chatWs.readyState !== 1) {
+      setMsg("chat-msg", "Chat is reconnecting. Try again.", true);
+      return;
+    }
+    chatWs.send(JSON.stringify({ type: "join", room: room }));
   }
 
   function connectChat() {
@@ -1592,6 +1607,11 @@
         btn.disabled = false;
         setMsg("feed-msg", postMsgFor(err && err.code), true);
       });
+    });
+    el("chat-room-lounge").addEventListener("click", function () { joinRoom("lounge"); });
+    el("chat-room-join").addEventListener("click", function () { joinRoom(el("chat-room-name").value); });
+    el("chat-room-name").addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") { ev.preventDefault(); joinRoom(el("chat-room-name").value); }
     });
     el("chat-advanced-btn").addEventListener("click", function () {
       var panel = el("chat-advanced-panel");
