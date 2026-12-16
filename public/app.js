@@ -690,7 +690,9 @@
       meta.appendChild(powerBit);
       li.appendChild(meta);
     }
-    if (msg.text === "https://fullstacc.fun/stream") {
+    if (Array.isArray(msg.parts) && msg.parts.length) {
+      /* parts render below */
+    } else if (msg.text === "https://fullstacc.fun/stream") {
       var radio = document.createElement("audio");
       radio.className = "msg-radio";
       radio.setAttribute("data-testid", "first-radio-player");
@@ -705,6 +707,31 @@
       text.textContent = msg.text;
       li.appendChild(text);
     }
+    if (Array.isArray(msg.parts) && msg.parts.length) {
+      appendFeedContent(li, msg.parts, msg.text, false);
+    }
+    function appendEngagementNotes(items, label, testid) {
+      if (!Array.isArray(items) || !items.length) return;
+      var box = document.createElement("div");
+      box.className = "msg-engagement-notes";
+      box.setAttribute("data-testid", testid);
+      for (var n = 0; n < items.length; n++) {
+        var note = document.createElement("div");
+        note.className = "msg-engagement-note";
+        var who = document.createElement("span");
+        who.className = "msg-name";
+        who.textContent = (items[n].name || "Someone") + " " + label;
+        var body = document.createElement("span");
+        body.className = "msg-text";
+        body.textContent = items[n].text || "";
+        note.appendChild(who);
+        note.appendChild(body);
+        box.appendChild(note);
+      }
+      li.appendChild(box);
+    }
+    appendEngagementNotes(msg.replyItems, "replied", "chat-message-replies");
+    appendEngagementNotes(msg.quoteItems, "quoted", "chat-message-quotes");
     var actions = document.createElement("div");
     actions.className = "feed-post-actions msg-actions";
     actions.setAttribute("data-testid", "chat-message-engagements");
@@ -785,7 +812,15 @@
       msg.noVouch = false;
     }
     function sendEngagement(kind, text) {
-      return api("/api/messages/" + String(msg.id) + "/" + kind, text === undefined ? {} : { text: text }).then(applyEngagement).catch(function (err) {
+      return api("/api/messages/" + String(msg.id) + "/" + kind, text === undefined ? {} : { text: text }).then(function (data) {
+        applyEngagement(data);
+        if (kind === "reply" || kind === "quote") {
+          api("/api/chat?room=" + encodeURIComponent(msg.room || chatRoom || "lounge")).then(function (room) {
+            renderMessages(room.messages || []);
+          }).catch(function () {});
+        }
+        if (typeof refreshMe === "function") refreshMe();
+      }).catch(function (err) {
         setMsg("chat-msg", err && err.code === "auth" ? "Sign in to vouch." : "Could not save that vouch.", true);
       });
     }
@@ -1077,6 +1112,8 @@
         el("chat-room").textContent = chatRoom;
         var roomPath = "/chat/" + encodeURIComponent(chatRoom);
         if (location.pathname !== roomPath) history.pushState({}, "", roomPath);
+        renderMessages(data.messages || []);
+      } else if (data.type === "history") {
         renderMessages(data.messages || []);
       } else if (data.type === "message") {
         if (!(data.message && data.message.noVouch && !(me && data.message.author === me.id))) appendMessage(data.message);
@@ -1405,7 +1442,7 @@
   }
 
   function partDataUrl(mime, content) {
-    return "data:" + baseMime(mime) + ";base64," + content;
+    return partDownloadUrl(mime, content);
   }
 
   function partDownloadUrl(mime, content) {
@@ -1530,6 +1567,91 @@
     });
   }
 
+  function sniffMime(mime, content) {
+    var m = baseMime(mime);
+    if (m && m !== "application/octet-stream" && m !== "binary/octet-stream") return m;
+    var raw = String(content || "");
+    var head = raw.slice(0, 16);
+    if (head.indexOf("%PDF") === 0 || head.indexOf("JVBER") === 0) return "application/pdf";
+    if (head.indexOf("\x89PNG") === 0 || raw.indexOf("iVBORw0KGgo") === 0) return "image/png";
+    if (head.indexOf("\xff\xd8\xff") === 0 || raw.indexOf("/9j/") === 0) return "image/jpeg";
+    if (head.indexOf("GIF8") === 0 || raw.indexOf("R0lGOD") === 0) return "image/gif";
+    if (raw.indexOf("UklGR") === 0) return "image/webp";
+    if (head.indexOf("ID3") === 0 || raw.indexOf("SUQz") === 0) return "audio/mpeg";
+    if (head.indexOf("OggS") === 0 || raw.indexOf("T2dnUw") === 0) return "audio/ogg";
+    if (head.indexOf("RIFF") === 0) return "audio/wav";
+    if (raw.indexOf("AAAAFGZ0eX") === 0 || raw.indexOf("AAAAGGZ0eX") === 0) return "video/mp4";
+    var trimmed = raw.trim();
+    if (trimmed.charAt(0) === "{" || trimmed.charAt(0) === "[") return "application/json";
+    if (trimmed.indexOf("<svg") === 0) return "image/svg+xml";
+    return m || "application/octet-stream";
+  }
+
+  function clipboardFiles(ev) {
+    var out = [];
+    var data = ev.clipboardData;
+    if (!data) return out;
+    if (data.files && data.files.length) {
+      for (var i = 0; i < data.files.length; i++) out.push(data.files[i]);
+    }
+    if (!out.length && data.items) {
+      for (var j = 0; j < data.items.length; j++) {
+        if (data.items[j].kind === "file") {
+          var file = data.items[j].getAsFile();
+          if (file) out.push(file);
+        }
+      }
+    }
+    return out;
+  }
+
+  var chatAttachments = [];
+
+  function renderChatAttachments() {
+    var box = el("chat-attachments");
+    if (!box) return;
+    while (box.firstChild) box.removeChild(box.firstChild);
+    box.hidden = chatAttachments.length === 0;
+    for (var i = 0; i < chatAttachments.length; i++) {
+      (function (attachment, index) {
+        var row = document.createElement("div");
+        row.className = "feed-attachment";
+        row.setAttribute("data-testid", "chat-attachment");
+        var mimeTag = document.createElement("span");
+        mimeTag.className = "feed-attachment-mime";
+        mimeTag.textContent = attachment.mime;
+        row.appendChild(mimeTag);
+        var label = document.createElement("span");
+        label.className = "feed-attachment-name";
+        label.textContent = attachment.name || attachment.mime;
+        row.appendChild(label);
+        var remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "secondary feed-attachment-remove";
+        remove.textContent = "Remove";
+        remove.addEventListener("click", function () {
+          chatAttachments.splice(index, 1);
+          renderChatAttachments();
+        });
+        row.appendChild(remove);
+        box.appendChild(row);
+      })(chatAttachments[i], i);
+    }
+  }
+
+  function addChatFiles(fileList) {
+    var files = [];
+    for (var i = 0; i < fileList.length; i++) files.push(fileList[i]);
+    if (!files.length) return;
+    Promise.all(files.map(readFeedFile)).then(function (items) {
+      for (var j = 0; j < items.length; j++) chatAttachments.push(items[j]);
+      renderChatAttachments();
+      setMsg("chat-msg", "");
+    }).catch(function (err) {
+      setMsg("chat-msg", postMsgFor(err && err.code ? err.code : "error"), true);
+    });
+  }
+
   function appendFeedContent(parent, parts, fallbackText, isReply) {
     var list = Array.isArray(parts) ? parts : [];
     var textClass = isReply ? "feed-reply-text" : "feed-post-text";
@@ -1557,7 +1679,7 @@
     wrap.setAttribute("data-testid", isReply ? "feed-reply-parts" : "feed-post-parts");
     for (var i = 0; i < list.length; i++) {
       var part = list[i] || {};
-      var mime = baseMime(part.mime || part.mimeType || "");
+      var mime = sniffMime(part.mime || part.mimeType || "", typeof part.content === "string" ? part.content : "");
       var content = typeof part.content === "string" ? part.content : "";
       if (mime === "text/plain" && content === "https://fullstacc.fun/stream") {
         var radioPost = document.createElement("audio");
@@ -2323,6 +2445,40 @@
       addFeedFiles(el("feed-files").files || []);
       el("feed-files").value = "";
     });
+    el("feed-input").addEventListener("paste", function (ev) {
+      var files = clipboardFiles(ev);
+      if (!files.length) return;
+      ev.preventDefault();
+      addFeedFiles(files);
+    });
+    el("feed-form").addEventListener("paste", function (ev) {
+      var files = clipboardFiles(ev);
+      if (!files.length) return;
+      ev.preventDefault();
+      addFeedFiles(files);
+    });
+    if (el("chat-attach-btn")) {
+      el("chat-attach-btn").addEventListener("click", function () { el("chat-files").click(); });
+    }
+    if (el("chat-files")) {
+      el("chat-files").addEventListener("change", function () {
+        addChatFiles(el("chat-files").files || []);
+        el("chat-files").value = "";
+      });
+    }
+    el("chat-input").addEventListener("paste", function (ev) {
+      var files = clipboardFiles(ev);
+      if (!files.length) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      addChatFiles(files);
+    }, true);
+    el("chat-form").addEventListener("paste", function (ev) {
+      var files = clipboardFiles(ev);
+      if (!files.length) return;
+      ev.preventDefault();
+      addChatFiles(files);
+    }, true);
     el("feed-form").addEventListener("submit", function (ev) {
       ev.preventDefault();
       var input = el("feed-input");
@@ -2419,7 +2575,29 @@
         return;
       }
       var text = el("chat-input").value;
-      if (!text.trim()) return;
+      if (!text.trim() && chatAttachments.length === 0) return;
+      if (chatAttachments.length) {
+        chatAwaiting = true;
+        el("chat-send").disabled = true;
+        setMsg("chat-msg", "");
+        var parts = chatAttachments.slice();
+        if (text.trim()) parts.unshift({ mime: "text/plain", content: text });
+        api("/api/messages", { room: chatRoom || "lounge", text: text, parts: parts }).then(function () {
+          chatAwaiting = false;
+          el("chat-send").disabled = false;
+          el("chat-input").value = "";
+          chatAttachments = [];
+          renderChatAttachments();
+          return api("/api/chat?room=" + encodeURIComponent(chatRoom || "lounge"));
+        }).then(function (room) {
+          if (room && room.messages) renderMessages(room.messages);
+        }).catch(function (err) {
+          chatAwaiting = false;
+          el("chat-send").disabled = false;
+          setMsg("chat-msg", err && err.code === "auth" ? "Sign in to post." : "Could not send that.", true);
+        });
+        return;
+      }
       chatAwaiting = true;
       el("chat-send").disabled = true;
       setMsg("chat-msg", "");

@@ -273,8 +273,11 @@
       <form id="chat-form" class="composer" autocomplete="off">
         <label class="sr-only" for="chat-input">Message</label>
         <textarea id="chat-input" data-testid="chat-input" rows="1" maxlength="500" placeholder="Say something" spellcheck="false" disabled></textarea>
+        <button id="chat-attach-btn" class="secondary attach-btn" type="button" data-testid="chat-attach-btn" aria-label="Attach files">Attach</button>
+        <input id="chat-files" class="sr-only" data-testid="chat-files" type="file" multiple tabindex="-1">
         <button id="chat-send" class="primary" type="submit" data-testid="chat-send-btn" disabled>Send</button>
       </form>
+      <div id="chat-attachments" class="feed-attachments" data-testid="chat-attachments" hidden></div>
       <p id="chat-msg" class="status chat-status" data-testid="chat-msg" aria-live="polite"></p>
     </section>
 

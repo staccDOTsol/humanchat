@@ -320,6 +320,24 @@ export class Ledger implements DurableObject {
 
     const route = method + " " + path;
     try {
+      if (method === "POST" && path === "/api/messages") {
+        const sess = await this.sessionFrom(request, store, now);
+        if (!sess) return fail("auth", 401);
+        if (sess.human.status !== "probation" && sess.human.status !== "proven") return fail("not_allowed", 403);
+        const room = typeof body.room === "string" && body.room.trim() ? body.room.trim().toLowerCase() : "lounge";
+        if (!/^[a-z0-9-]{1,32}$/.test(room)) return fail("room", 400);
+        const parts = body.parts;
+        if (!Array.isArray(parts) || parts.length < 1) return fail("parts", 400);
+        const text = typeof body.text === "string" ? body.text : "";
+        const res = store.addMessageWithParts(sess.human.id, room, text, parts, now);
+        if (!res.ok) return fail(res.reason, res.reason === "auth" ? 401 : res.reason === "rate" ? 429 : 400);
+        const frame = { type: "message", message: res.message };
+        for (const otherWs of this.ctx.getWebSockets()) {
+          const other = otherWs.deserializeAttachment() as WsAttachment | null;
+          if (other && other.mode === "chat" && other.room === room) safeSend(otherWs, frame);
+        }
+        return json(res);
+      }
       const messageAction = method === "POST" ? path.match(/^\/api\/messages\/(\d+)\/(like|reply|repost|quote)$/) : null;
       if (messageAction) {
         const sess = await this.sessionFrom(request, store, now);
@@ -330,6 +348,14 @@ export class Ledger implements DurableObject {
         const text = typeof body.text === "string" ? body.text : "";
         const res = store.engageMessage(sess.human.id, messageId, kind, now, text);
         if (!res.ok) return fail(res.reason, res.reason === "auth" ? 401 : 400);
+        const room = store.messageRoom(messageId);
+        if (room) {
+          const frame = { type: "history", room, messages: store.history(room) };
+          for (const otherWs of this.ctx.getWebSockets()) {
+            const other = otherWs.deserializeAttachment() as WsAttachment | null;
+            if (other && other.mode === "chat" && other.room === room) safeSend(otherWs, frame);
+          }
+        }
         return json(res);
       }
       const idAction = method === "POST" ? path.match(/^\/api\/(?:posts|feed)\/(\d+)\/(like|repost|quote)$/) : null;

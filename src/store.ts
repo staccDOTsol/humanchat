@@ -291,6 +291,7 @@ export class Store {
     this.ensurePostEngageColumns();
     this.ensurePostPartNameColumn();
     this.ensureMessageVouchTable();
+    this.ensureMessagePartsTable();
     this.backfillVouchRedemptions();
     this.ensureRadioFirstPost();
     this.backfillForks();
@@ -309,6 +310,17 @@ export class Store {
     const cols = this.db.all<{ name: string }>("PRAGMA table_info(posts)").map((c) => c.name);
     if (!cols.includes("repost_of")) this.db.run("ALTER TABLE posts ADD COLUMN repost_of INTEGER");
     if (!cols.includes("quote_of")) this.db.run("ALTER TABLE posts ADD COLUMN quote_of INTEGER");
+  }
+
+  private ensureMessagePartsTable(): void {
+    this.db.execScript(`CREATE TABLE IF NOT EXISTS message_parts (
+      message_id INTEGER NOT NULL,
+      idx INTEGER NOT NULL,
+      mime TEXT NOT NULL,
+      content TEXT NOT NULL,
+      name TEXT,
+      PRIMARY KEY (message_id, idx)
+    )`);
   }
 
   private ensureMessageVouchTable(): void {
@@ -390,13 +402,40 @@ export class Store {
     );
     const balances = new Map<string, number>();
     for (const r of balanceRows) balances.set(r.human_id, Number(r.b ?? 0));
+    const received = new Map<string, number>();
+    const bump = (id: string, n: number) => received.set(id, (received.get(id) ?? 0) + n);
+    for (const row of this.db.all<{ author: string; n: number }>(
+      `SELECT m.human_id AS author, COUNT(*) AS n
+       FROM message_vouches v JOIN messages m ON m.id = v.message_id
+       GROUP BY m.human_id`,
+    )) bump(row.author, Number(row.n ?? 0));
+    for (const row of this.db.all<{ author: string; n: number }>(
+      `SELECT p.human_id AS author, COUNT(*) AS n
+       FROM likes l JOIN posts p ON p.id = l.post_id
+       GROUP BY p.human_id`,
+    )) bump(row.author, Number(row.n ?? 0));
+    for (const row of this.db.all<{ author: string; n: number }>(
+      `SELECT parent.human_id AS author, COUNT(*) AS n
+       FROM posts child JOIN posts parent ON parent.id = child.parent_id
+       GROUP BY parent.human_id`,
+    )) bump(row.author, Number(row.n ?? 0));
+    for (const row of this.db.all<{ author: string; n: number }>(
+      `SELECT target.human_id AS author, COUNT(*) AS n
+       FROM posts child JOIN posts target ON target.id = child.repost_of
+       GROUP BY target.human_id`,
+    )) bump(row.author, Number(row.n ?? 0));
+    for (const row of this.db.all<{ author: string; n: number }>(
+      `SELECT target.human_id AS author, COUNT(*) AS n
+       FROM posts child JOIN posts target ON target.id = child.quote_of
+       GROUP BY target.human_id`,
+    )) bump(row.author, Number(row.n ?? 0));
     const players: TournamentPlayer[] = humans.map((h) => {
       const voucherAdmitted = h.voucher_id !== null && admittedIds.has(h.voucher_id);
       return {
         id: h.id,
         name: h.name,
         standing: balances.get(h.id) ?? 0,
-        vouchesReceived: voucherAdmitted ? 1 : 0,
+        vouchesReceived: (voucherAdmitted ? 1 : 0) + (received.get(h.id) ?? 0),
         provenAt: h.proven_at ?? h.admitted_at ?? h.created_at ?? null,
       };
     });
@@ -1322,6 +1361,9 @@ export class Store {
     likes: number; replies: number; reposts: number; quotes: number; vouches: number;
     liked: boolean; replied: boolean; reposted: boolean; quoted: boolean;
     noVouch: boolean;
+    replyItems: { author: string; name: string; text: string; at: number }[];
+    quoteItems: { author: string; name: string; text: string; at: number }[];
+    parts: { mime: string; mimeType: string; content: string; name?: string }[];
   }[] {
     const rows = this.db.all<{ id: number; room: string; human_id: string; name: string; text: string; created_at: number }>(
       "SELECT id, room, human_id, name, text, created_at FROM messages WHERE room = ? ORDER BY id DESC LIMIT 200", room,
@@ -1337,9 +1379,25 @@ export class Store {
     const authors = this.db.all<{ id: string; voucher_id: string | null }>("SELECT id, voucher_id FROM humans");
     const voucherOf = new Map<string, string | null>();
     for (const a of authors) voucherOf.set(a.id, a.voucher_id);
-    const engageRows = this.db.all<{ message_id: number; human_id: string; kind: string }>(
-      "SELECT message_id, human_id, kind FROM message_vouches",
+    const engageRows = this.db.all<{ message_id: number; human_id: string; kind: string; text: string | null; created_at: number; name: string }>(
+      `SELECT v.message_id, v.human_id, v.kind, v.text, v.created_at, h.name
+       FROM message_vouches v JOIN humans h ON h.id = v.human_id
+       ORDER BY v.created_at, v.message_id`,
     );
+    const replyItems = new Map<number, { author: string; name: string; text: string; at: number }[]>();
+    const quoteItems = new Map<number, { author: string; name: string; text: string; at: number }[]>();
+    const partRows = this.db.all<{ message_id: number; mime: string; content: string; name: string | null }>(
+      "SELECT message_id, mime, content, name FROM message_parts ORDER BY message_id, idx",
+    );
+    const partsByMessage = new Map<number, { mime: string; mimeType: string; content: string; name?: string }[]>();
+    for (const row of partRows) {
+      const id = Number(row.message_id);
+      const list = partsByMessage.get(id) ?? [];
+      const part: { mime: string; mimeType: string; content: string; name?: string } = { mime: row.mime, mimeType: row.mime, content: row.content };
+      if (row.name) part.name = row.name;
+      list.push(part);
+      partsByMessage.set(id, list);
+    }
     const engage = new Map<number, { likes: number; replies: number; reposts: number; quotes: number; liked: boolean; replied: boolean; reposted: boolean; quoted: boolean }>();
     for (const row of engageRows) {
       const id = Number(row.message_id);
@@ -1353,6 +1411,12 @@ export class Store {
       else if (row.kind === "reply") { cur.replies++; if (mine) cur.replied = true; }
       else if (row.kind === "repost") { cur.reposts++; if (mine) cur.reposted = true; }
       else if (row.kind === "quote") { cur.quotes++; if (mine) cur.quoted = true; }
+      if ((row.kind === "reply" || row.kind === "quote") && row.text) {
+        const bucket = row.kind === "reply" ? replyItems : quoteItems;
+        const list = bucket.get(id) ?? [];
+        list.push({ author: row.human_id, name: row.name, text: row.text, at: row.created_at });
+        bucket.set(id, list);
+      }
     }
     const decorate = (m: { id: number; room: string; author: string; name: string; text: string; at: number }) => {
       const standing = balances.get(m.author) ?? 0;
@@ -1376,6 +1440,9 @@ export class Store {
         reposted: e.reposted,
         quoted: e.quoted,
         noVouch: !authorVouched && vouches === 0,
+        replyItems: replyItems.get(m.id) ?? [],
+        quoteItems: quoteItems.get(m.id) ?? [],
+        parts: partsByMessage.get(m.id) ?? [],
       };
     };
     const mapped = rows.reverse().map((r) => decorate({
@@ -1428,6 +1495,48 @@ export class Store {
         rank: this.tournamentRank(humanId).rank,
       },
     };
+  }
+
+  addMessageWithParts(humanId: string, room: string, text: string, parts: unknown, now: number): {
+    ok: true; message: Record<string, unknown>;
+  } | { ok: false; reason: string } {
+    const h = this.human(humanId);
+    if (!h || (h.status !== "probation" && h.status !== "proven")) return { ok: false, reason: "auth" };
+    if (!/^[a-z0-9-]{1,32}$/.test(room)) return { ok: false, reason: "room" };
+    const normalized = normalizePostParts(parts, text || " ");
+    if (!normalized.ok) return normalized;
+    const body = typeof text === "string" && text.trim() ? text : (normalized.text || normalized.parts.map((part) => part.name || part.mime).join("\n"));
+    if (!body || body.length > 500) {
+      if (!normalized.parts.length) return { ok: false, reason: "length" };
+    }
+    const storedText = (body || normalized.parts[0]?.name || "attachment").slice(0, 500);
+    const c = Number(this.db.all<{ c: number }>(
+      "SELECT COUNT(*) AS c FROM messages WHERE human_id = ? AND created_at > ?", humanId, now - 60000,
+    )[0]?.c ?? 0);
+    if (c >= 12) return { ok: false, reason: "rate" };
+    let id = 0;
+    this.db.tx(() => {
+      const day = utcDay(now);
+      this.db.run("INSERT INTO messages(room, human_id, name, text, created_at) VALUES (?, ?, ?, ?, ?)", room, humanId, h.name, storedText, now);
+      id = Number(this.db.all<{ id: number }>("SELECT last_insert_rowid() AS id")[0]!.id);
+      for (let i = 0; i < normalized.parts.length; i++) {
+        const part = normalized.parts[i];
+        this.db.run(
+          "INSERT INTO message_parts(message_id, idx, mime, content, name) VALUES (?, ?, ?, ?, ?)",
+          id, i, part.mime, part.content, part.name ?? null,
+        );
+      }
+      this.db.run("INSERT OR IGNORE INTO room_daily(day, room, human_id) VALUES (?, ?, ?)", day, room, humanId);
+      this.recordRoomReader(humanId, room);
+    });
+    const history = this.history(room, humanId);
+    const message = history.find((m) => m.id === id);
+    if (!message) return { ok: false, reason: "bad_message" };
+    return { ok: true, message };
+  }
+
+  messageRoom(messageId: number): string | null {
+    return this.db.all<{ room: string }>("SELECT room FROM messages WHERE id = ?", messageId)[0]?.room ?? null;
   }
 
   messageAuthor(messageId: number): string | null {
@@ -1607,7 +1716,9 @@ export class Store {
         );
       }
     });
-    void engageTargetId;
+    if (parentId !== null || repostOf !== null || quoteOf !== null) {
+      if (this.balance(humanId) > 0) this.debit(humanId, 1, "engagement_vouch", "p:" + String(engageTargetId ?? parentId ?? repostOf ?? quoteOf) + ":post", now);
+    }
     return {
       ok: true,
       post: {
@@ -1899,6 +2010,7 @@ export class Store {
         );
       }
     });
+    if (this.balance(humanId) > 0) this.debit(humanId, 1, "engagement_vouch", "p:" + String(rootId) + ":" + kind, now);
     return { ok: true, post: { id } };
   }
 
@@ -1918,6 +2030,11 @@ export class Store {
     )[0];
     if (kind === "like" && existing) {
       this.db.run("DELETE FROM message_vouches WHERE message_id = ? AND human_id = ? AND kind = ?", messageId, humanId, kind);
+      const locked = this.db.all<{ delta: number }>(
+        "SELECT delta FROM ledger WHERE human_id = ? AND kind = 'engagement_vouch' AND ref = ? ORDER BY id DESC LIMIT 1",
+        humanId, "m:" + String(messageId) + ":like",
+      )[0];
+      if (locked && locked.delta < 0) this.credit(humanId, -locked.delta, "engagement_release", "m:" + String(messageId) + ":like", now);
     } else if (!existing) {
       const body = kind === "reply" || kind === "quote" ? String(text || "").slice(0, 500) : null;
       if ((kind === "reply" || kind === "quote") && !String(text || "").trim()) return { ok: false, reason: "length" };
@@ -1925,6 +2042,7 @@ export class Store {
         "INSERT OR IGNORE INTO message_vouches(message_id, human_id, kind, text, created_at) VALUES (?, ?, ?, ?, ?)",
         messageId, humanId, kind, body, now,
       );
+      if (this.balance(humanId) > 0) this.debit(humanId, 1, "engagement_vouch", "m:" + String(messageId) + ":" + kind, now);
     }
     const counts = { likes: 0, replies: 0, reposts: 0, quotes: 0, liked: false, replied: false, reposted: false, quoted: false };
     const rows = this.db.all<{ human_id: string; kind: string }>(
@@ -1955,9 +2073,15 @@ export class Store {
     if (existing) {
       this.db.run("DELETE FROM likes WHERE post_id = ? AND human_id = ?", postId, humanId);
       liked = false;
+      const locked = this.db.all<{ delta: number }>(
+        "SELECT delta FROM ledger WHERE human_id = ? AND kind = 'engagement_vouch' AND ref = ? ORDER BY id DESC LIMIT 1",
+        humanId, "p:" + String(postId) + ":like",
+      )[0];
+      if (locked && locked.delta < 0) this.credit(humanId, -locked.delta, "engagement_release", "p:" + String(postId) + ":like", now);
     } else {
       this.db.run("INSERT OR IGNORE INTO likes(post_id, human_id, created_at) VALUES (?, ?, ?)", postId, humanId, now);
       liked = true;
+      if (this.balance(humanId) > 0) this.debit(humanId, 1, "engagement_vouch", "p:" + String(postId) + ":like", now);
     }
     const likes = Number(this.db.all<{ c: number }>("SELECT COUNT(*) AS c FROM likes WHERE post_id = ?", postId)[0]?.c ?? 0);
     return { ok: true, liked, likes };
