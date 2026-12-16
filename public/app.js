@@ -31,7 +31,7 @@
     { value: "new", label: "New" }
   ];
   var FEED_MAX_PART_BYTES = 64 * 1024;
-  var FEED_MAX_POST_BYTES = 128 * 1024;
+  var FEED_MAX_POST_BYTES = 16 * 1024 * 1024;
   var feedAttachments = [];
   var feedPreset = readStoredFeedPreset();
   var feedRefreshTimer = null;
@@ -169,7 +169,6 @@
     if (code === "invalid_code" || code === "code_used" || code === "founder_used" || code === "challenge_used") return "This link is used or expired.";
     if (code === "rate_code" || code === "rate_ip") return "Too many tries. Wait a little.";
     if (code === "fresh_required") return "Verify your passkey to keep sending.";
-    if (code === "paste") return "Paste is off. Type it.";
     if (code === "typing") return "Type it yourself, a little slower.";
     if (code === "rate") return "Slow down a little.";
     if (code === "length") return "Keep it under 500.";
@@ -456,8 +455,7 @@
         else setMsg("interview-status", "We could not confirm this time.", true);
         el("interview-retry").hidden = false;
       } else if (data.type === "error") {
-        if (data.code === "paste") setMsg("interview-status", "Paste is off. Type it.", true);
-        else if (data.code === "fresh_required") setMsg("interview-status", msgFor("fresh_required"), true);
+        if (data.code === "fresh_required") setMsg("interview-status", msgFor("fresh_required"), true);
         else if (data.code === "typing") setMsg("interview-status", msgFor("typing"), true);
         else if (data.code === "length") setMsg("interview-status", "That answer is too long.", true);
         else if (data.code === "edit" || data.code === "replay") setMsg("interview-status", "One moment, try typing again.", true);
@@ -548,20 +546,7 @@
   }
 
   function wireEditor(input, getPrev, setPrev, sendEdit, extraGuard) {
-    input.addEventListener("paste", function (ev) {
-      ev.preventDefault();
-      if (extraGuard) extraGuard("paste");
-    });
-    input.addEventListener("drop", function (ev) {
-      ev.preventDefault();
-      if (extraGuard) extraGuard("paste");
-    });
-    input.addEventListener("beforeinput", function (ev) {
-      if (ev.inputType && ev.inputType.indexOf("Paste") >= 0) {
-        ev.preventDefault();
-        if (extraGuard) extraGuard("paste");
-      }
-    });
+    // Paste and drop stay allowed.
     input.addEventListener("input", function () {
       var prev = getPrev();
       var next = input.value;
@@ -771,9 +756,9 @@
     var replyForm = document.createElement("form");
     replyForm.className = "composer";
     replyForm.hidden = true;
-    var replyInput = document.createElement("input");
-    replyInput.type = "text";
-    replyInput.maxLength = 500;
+    var replyInput = document.createElement("textarea");
+    replyInput.rows = 3;
+    replyInput.maxLength = 65536;
     replyInput.placeholder = "Reply";
     replyInput.setAttribute("aria-label", "Reply");
     var replySend = document.createElement("button");
@@ -787,9 +772,9 @@
     var quoteForm = document.createElement("form");
     quoteForm.className = "composer";
     quoteForm.hidden = true;
-    var quoteInput = document.createElement("input");
-    quoteInput.type = "text";
-    quoteInput.maxLength = 500;
+    var quoteInput = document.createElement("textarea");
+    quoteInput.rows = 3;
+    quoteInput.maxLength = 65536;
     quoteInput.placeholder = "Quote post";
     quoteInput.setAttribute("aria-label", "Quote post");
     var quoteSend = document.createElement("button");
@@ -1465,7 +1450,6 @@
     return new Promise(function (resolve, reject) {
       var mime = feedMimeForFile(file);
       if (!mime) mime = "application/octet-stream";
-      if (file.size > FEED_MAX_PART_BYTES) { reject({ code: "part_size" }); return; }
       var reader = new FileReader();
       reader.onerror = function () { reject(new Error("read")); };
       if (isTextualMime(mime)) {
@@ -1970,7 +1954,7 @@
     replyInput.id = inputId;
     replyInput.setAttribute("data-testid", "feed-reply-input");
     replyInput.rows = 1;
-    replyInput.maxLength = 280;
+    replyInput.maxLength = 65536;
     replyInput.placeholder = "Write a reply";
     replyInput.spellcheck = false;
     replyInput.setAttribute("aria-label", "Reply to " + String(post.name || "post"));
@@ -2017,7 +2001,7 @@
     var quoteInput = document.createElement("textarea");
     quoteInput.setAttribute("data-testid", "feed-quote-input");
     quoteInput.rows = 1;
-    quoteInput.maxLength = 280;
+    quoteInput.maxLength = 65536;
     quoteInput.placeholder = "Add a quote";
     var quoteAttachBtn = document.createElement("button");
     quoteAttachBtn.type = "button";
@@ -2374,7 +2358,6 @@
       function (v) { interviewPrev = v; },
       sendInterviewEdit,
       function (code) {
-        if (code === "paste") setMsg("interview-status", "Paste is off. Type it.", true);
       }
     );
     el("interview-answer").addEventListener("input", function () {
@@ -2601,7 +2584,19 @@
       chatAwaiting = true;
       el("chat-send").disabled = true;
       setMsg("chat-msg", "");
-      chatWs.send(JSON.stringify({ type: "send", text: text }));
+      api("/api/messages", { room: chatRoom || "lounge", text: text, parts: [{ mime: "text/plain", content: text }] }).then(function () {
+        chatAwaiting = false;
+        el("chat-send").disabled = false;
+        el("chat-input").value = "";
+        chatPrev = "";
+        return api("/api/chat?room=" + encodeURIComponent(chatRoom || "lounge"));
+      }).then(function (room) {
+        if (room && room.messages) renderMessages(room.messages);
+      }).catch(function (err) {
+        chatAwaiting = false;
+        el("chat-send").disabled = false;
+        setMsg("chat-msg", err && err.code === "auth" ? "Sign in to post." : "Could not send that.", true);
+      });
     });
     el("chat-input").addEventListener("input", function () {
       autoGrow(el("chat-input"), 128);
@@ -2612,7 +2607,6 @@
       function (v) { chatPrev = v; },
       sendChatEdit,
       function (code) {
-        if (code === "paste") setMsg("chat-msg", "Paste is off. Type it.", true);
       }
     );
   }

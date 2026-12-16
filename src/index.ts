@@ -326,9 +326,12 @@ export class Ledger implements DurableObject {
         if (sess.human.status !== "probation" && sess.human.status !== "proven") return fail("not_allowed", 403);
         const room = typeof body.room === "string" && body.room.trim() ? body.room.trim().toLowerCase() : "lounge";
         if (!/^[a-z0-9-]{1,32}$/.test(room)) return fail("room", 400);
-        const parts = body.parts;
-        if (!Array.isArray(parts) || parts.length < 1) return fail("parts", 400);
         const text = typeof body.text === "string" ? body.text : "";
+        let parts = body.parts;
+        if (!Array.isArray(parts) || parts.length < 1) {
+          if (!text.trim()) return fail("parts", 400);
+          parts = [{ mime: "text/plain", content: text }];
+        }
         const res = store.addMessageWithParts(sess.human.id, room, text, parts, now);
         if (!res.ok) return fail(res.reason, res.reason === "auth" ? 401 : res.reason === "rate" ? 429 : 400);
         const frame = { type: "message", message: res.message };
@@ -984,8 +987,8 @@ export class Ledger implements DurableObject {
       const at = msg.at;
       const del = msg.del;
       const ins = msg.ins;
-      if (!Number.isInteger(at) || !Number.isInteger(del) || typeof ins !== "string" || at < 0 || del < 0 || ins.length > 40) {
-        safeSend(ws, { type: "error", code: typeof ins === "string" && ins.length > 40 ? "paste" : "edit" });
+      if (!Number.isInteger(at) || !Number.isInteger(del) || typeof ins !== "string" || at < 0 || del < 0) {
+        safeSend(ws, { type: "error", code: "edit" });
         return;
       }
       const draft = store.getChatDraft(att.wsId);
@@ -1011,11 +1014,6 @@ export class Ledger implements DurableObject {
       const draft = store.getChatDraft(att.wsId);
       if (draft.room !== att.room) {
         safeSend(ws, { type: "error", code: "edit" });
-        return;
-      }
-      const started = draft.edits[0]?.t ?? now;
-      if (!typingFloor(draft.edits, text, started, now, "chat")) {
-        safeSend(ws, { type: "error", code: "typing" });
         return;
       }
       const res = store.addMessage(att.humanId, att.room, text, now);
@@ -1065,7 +1063,6 @@ export class Ledger implements DurableObject {
         if (!Array.isArray(a.edits)) return false;
         const edits = a.edits as EditEvent[];
         if (rebuild(edits) !== a.text) return false;
-        if (!typingFloor(edits, a.text, a.startedAt, a.finishedAt, "interview")) return false;
       }
       return true;
     } catch {
@@ -1132,12 +1129,8 @@ export class Ledger implements DurableObject {
         safeSend(ws, { type: "error", code: "edit" });
         return;
       }
-      if (ins.length > 20) {
-        safeSend(ws, { type: "error", code: "paste" });
-        return;
-      }
       const next = applyEdit(progress.draft, at, del, ins);
-      if (next === null || next.length > 280) {
+      if (next === null || next.length > 65536) {
         safeSend(ws, { type: "error", code: next === null ? "edit" : "length" });
         return;
       }
@@ -1158,8 +1151,7 @@ export class Ledger implements DurableObject {
         return;
       }
       const started = progress.questionStartedAt;
-      const ok = rebuild(progress.edits) === text &&
-        typingFloor(progress.edits, text, started, now, "interview");
+      const ok = rebuild(progress.edits) === text && text.trim().length > 0;
       if (!ok) {
         await this.failInterviewSocket(ws, store, att, iv, "typing", false, now);
         return;

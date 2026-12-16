@@ -154,7 +154,7 @@
         <h1 id="interview-question" class="question" data-testid="interview-question">Get ready.</h1>
         <label class="sr-only" for="interview-answer">Your answer</label>
         <div class="field">
-          <textarea id="interview-answer" data-testid="interview-answer" maxlength="280" rows="3" autocomplete="off" autocapitalize="sentences" spellcheck="false" disabled placeholder="Type your answer in your own words..."></textarea>
+          <textarea id="interview-answer" data-testid="interview-answer" maxlength="65536" rows="3" autocomplete="off" autocapitalize="sentences" spellcheck="false" disabled placeholder="Type your answer in your own words..."></textarea>
           <span id="interview-count" class="char-count" aria-hidden="true">0 / 280</span>
         </div>
         <div class="row">
@@ -272,7 +272,7 @@
 
       <form id="chat-form" class="composer" autocomplete="off">
         <label class="sr-only" for="chat-input">Message</label>
-        <textarea id="chat-input" data-testid="chat-input" rows="1" maxlength="500" placeholder="Say something" spellcheck="false" disabled></textarea>
+        <textarea id="chat-input" data-testid="chat-input" rows="1" maxlength="65536" placeholder="Say something" spellcheck="false" disabled></textarea>
         <button id="chat-attach-btn" class="secondary attach-btn" type="button" data-testid="chat-attach-btn" aria-label="Attach files">Attach</button>
         <input id="chat-files" class="sr-only" data-testid="chat-files" type="file" multiple tabindex="-1">
         <button id="chat-send" class="primary" type="submit" data-testid="chat-send-btn" disabled>Send</button>
@@ -324,7 +324,7 @@
 
       <form id="feed-form" class="composer feed-composer" autocomplete="off">
         <label class="sr-only" for="feed-input">Write a post</label>
-        <textarea id="feed-input" data-testid="feed-input" rows="1" maxlength="280" placeholder="Write a post" spellcheck="false" disabled></textarea>
+        <textarea id="feed-input" data-testid="feed-input" rows="1" maxlength="65536" placeholder="Write a post" spellcheck="false" disabled></textarea>
         <button id="feed-attach-btn" class="secondary attach-btn" type="button" data-testid="feed-attach-btn" aria-label="Attach files">Attach</button>
         <input id="feed-files" class="sr-only" data-testid="feed-files" type="file" multiple tabindex="-1">
         <button id="feed-post-btn" class="primary" type="submit" data-testid="feed-post-btn" disabled>Post</button>

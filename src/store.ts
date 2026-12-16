@@ -172,10 +172,68 @@ export type PostMime = (typeof ALLOWED_POST_MIMES)[number];
 const ALLOWED_MIME_SET = new Set<string>(ALLOWED_POST_MIMES);
 
 export const MAX_PART_BYTES = 64 * 1024;
-export const MAX_POST_BYTES = 128 * 1024;
-export const MAX_POST_PARTS = 32;
+export const MAX_POST_BYTES = 16 * 1024 * 1024;
+export const MAX_POST_PARTS = 1024;
 
 const utf8 = new TextEncoder();
+
+function splitStoredContent(content: string, maxBytes: number): string[] {
+  const encoder = utf8;
+  if (encoder.encode(content).length <= maxBytes) return [content];
+  const chunks: string[] = [];
+  let current = "";
+  let bytes = 0;
+  for (const ch of content) {
+    const size = encoder.encode(ch).length;
+    if (bytes + size > maxBytes && current) {
+      chunks.push(current);
+      current = "";
+      bytes = 0;
+    }
+    current += ch;
+    bytes += size;
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
+function splitOversizedParts(parts: StoredPostPart[]): StoredPostPart[] {
+  const out: StoredPostPart[] = [];
+  let group = 1;
+  for (const part of parts) {
+    const chunks = splitStoredContent(part.content, MAX_PART_BYTES);
+    if (chunks.length === 1) {
+      out.push(part);
+      continue;
+    }
+    const pieceGroup = group++;
+    for (const chunk of chunks) {
+      out.push({ ...part, content: chunk, pieceGroup });
+    }
+  }
+  return out;
+}
+
+function reassembleParts<T extends { mime: string; content: string; name?: string | null; piece_group?: number | null }>(rows: T[]): { mime: string; content: string; name?: string }[] {
+  const out: { mime: string; content: string; name?: string; pieceGroup?: number }[] = [];
+  for (const row of rows) {
+    const group = row.piece_group == null ? null : Number(row.piece_group);
+    const prev = out.length ? out[out.length - 1] : null;
+    if (group != null && prev && prev.pieceGroup === group) {
+      prev.content += row.content;
+      continue;
+    }
+    const part: { mime: string; content: string; name?: string; pieceGroup?: number } = { mime: row.mime, content: row.content };
+    if (row.name) part.name = row.name;
+    if (group != null) part.pieceGroup = group;
+    out.push(part);
+  }
+  return out.map((part) => {
+    const clean: { mime: string; content: string; name?: string } = { mime: part.mime, content: part.content };
+    if (part.name) clean.name = part.name;
+    return clean;
+  });
+}
 
 function utf8Bytes(text: string): number {
   return utf8.encode(text).length;
@@ -185,6 +243,7 @@ interface StoredPostPart {
   mime: string;
   content: string;
   name?: string;
+  pieceGroup?: number;
 }
 
 function publicPart(part: StoredPostPart): PostPart {
@@ -219,7 +278,6 @@ function normalizePostParts(
       const rawName = raw.name ?? raw.filename ?? raw.fileName;
       const name = typeof rawName === "string" ? rawName.trim().slice(0, 255) : "";
       const bytes = utf8Bytes(content);
-      if (bytes > MAX_PART_BYTES) return { ok: false, reason: "part_size" };
       total += bytes;
       if (total > MAX_POST_BYTES) return { ok: false, reason: "post_size" };
       parts.push(name ? { mime, content, name } : { mime, content });
@@ -232,13 +290,15 @@ function normalizePostParts(
       .map((p) => p.content.trim())
       .filter((t) => t.length > 0)
       .join("\n");
-    return { ok: true, parts, text };
+    const split = splitOversizedParts(parts);
+    if (split.length > MAX_POST_PARTS) return { ok: false, reason: "parts" };
+    return { ok: true, parts: split, text };
   }
   if (typeof rawText !== "string") return { ok: false, reason: "length" };
   const text = rawText.trim();
-  if (text.length < 1 || text.length > 280) return { ok: false, reason: "length" };
-  if (utf8Bytes(text) > MAX_PART_BYTES) return { ok: false, reason: "length" };
-  return { ok: true, parts: [{ mime: "text/plain", content: text }], text };
+  if (text.length < 1) return { ok: false, reason: "length" };
+  if (utf8Bytes(text) > MAX_POST_BYTES) return { ok: false, reason: "post_size" };
+  return { ok: true, parts: splitOversizedParts([{ mime: "text/plain", content: text }]), text };
 }
 
 function isPublicPartList(parts: PostPart[]): boolean {
@@ -292,6 +352,7 @@ export class Store {
     this.ensurePostPartNameColumn();
     this.ensureMessageVouchTable();
     this.ensureMessagePartsTable();
+    this.ensurePieceGroupColumns();
     this.backfillVouchRedemptions();
     this.ensureRadioFirstPost();
     this.backfillForks();
@@ -310,6 +371,13 @@ export class Store {
     const cols = this.db.all<{ name: string }>("PRAGMA table_info(posts)").map((c) => c.name);
     if (!cols.includes("repost_of")) this.db.run("ALTER TABLE posts ADD COLUMN repost_of INTEGER");
     if (!cols.includes("quote_of")) this.db.run("ALTER TABLE posts ADD COLUMN quote_of INTEGER");
+  }
+
+  private ensurePieceGroupColumns(): void {
+    const postCols = this.db.all<{ name: string }>("PRAGMA table_info(post_parts)").map((c) => c.name);
+    if (!postCols.includes("piece_group")) this.db.run("ALTER TABLE post_parts ADD COLUMN piece_group INTEGER");
+    const messageCols = this.db.all<{ name: string }>("PRAGMA table_info(message_parts)").map((c) => c.name);
+    if (!messageCols.includes("piece_group")) this.db.run("ALTER TABLE message_parts ADD COLUMN piece_group INTEGER");
   }
 
   private ensureMessagePartsTable(): void {
@@ -1386,17 +1454,23 @@ export class Store {
     );
     const replyItems = new Map<number, { author: string; name: string; text: string; at: number }[]>();
     const quoteItems = new Map<number, { author: string; name: string; text: string; at: number }[]>();
-    const partRows = this.db.all<{ message_id: number; mime: string; content: string; name: string | null }>(
-      "SELECT message_id, mime, content, name FROM message_parts ORDER BY message_id, idx",
+    const partRows = this.db.all<{ message_id: number; mime: string; content: string; name: string | null; piece_group: number | null }>(
+      "SELECT message_id, mime, content, name, piece_group FROM message_parts ORDER BY message_id, idx",
     );
-    const partsByMessage = new Map<number, { mime: string; mimeType: string; content: string; name?: string }[]>();
+    const rawByMessage = new Map<number, { mime: string; content: string; name: string | null; piece_group: number | null }[]>();
     for (const row of partRows) {
       const id = Number(row.message_id);
-      const list = partsByMessage.get(id) ?? [];
-      const part: { mime: string; mimeType: string; content: string; name?: string } = { mime: row.mime, mimeType: row.mime, content: row.content };
-      if (row.name) part.name = row.name;
-      list.push(part);
-      partsByMessage.set(id, list);
+      const list = rawByMessage.get(id) ?? [];
+      list.push(row);
+      rawByMessage.set(id, list);
+    }
+    const partsByMessage = new Map<number, { mime: string; mimeType: string; content: string; name?: string }[]>();
+    for (const [id, rows] of rawByMessage) {
+      partsByMessage.set(id, reassembleParts(rows).map((part) => {
+        const out: { mime: string; mimeType: string; content: string; name?: string } = { mime: part.mime, mimeType: part.mime, content: part.content };
+        if (part.name) out.name = part.name;
+        return out;
+      }));
     }
     const engage = new Map<number, { likes: number; replies: number; reposts: number; quotes: number; liked: boolean; replied: boolean; reposted: boolean; quoted: boolean }>();
     for (const row of engageRows) {
@@ -1470,7 +1544,7 @@ export class Store {
       "SELECT COUNT(*) AS c FROM messages WHERE human_id = ? AND created_at > ?", humanId, now - 60000,
     )[0]?.c ?? 0);
     if (c >= 12) return { ok: false, reason: "rate" };
-    if (text.length < 1 || text.length > 500) return { ok: false, reason: "length" };
+    if (text.length < 1 || utf8Bytes(text) > MAX_POST_BYTES) return { ok: false, reason: "length" };
     let id = 0;
     this.db.tx(() => {
       const day = utcDay(now);
@@ -1506,10 +1580,10 @@ export class Store {
     const normalized = normalizePostParts(parts, text || " ");
     if (!normalized.ok) return normalized;
     const body = typeof text === "string" && text.trim() ? text : (normalized.text || normalized.parts.map((part) => part.name || part.mime).join("\n"));
-    if (!body || body.length > 500) {
+    if (!body) {
       if (!normalized.parts.length) return { ok: false, reason: "length" };
     }
-    const storedText = (body || normalized.parts[0]?.name || "attachment").slice(0, 500);
+    const storedText = body || normalized.parts[0]?.name || "attachment";
     const c = Number(this.db.all<{ c: number }>(
       "SELECT COUNT(*) AS c FROM messages WHERE human_id = ? AND created_at > ?", humanId, now - 60000,
     )[0]?.c ?? 0);
@@ -1522,8 +1596,8 @@ export class Store {
       for (let i = 0; i < normalized.parts.length; i++) {
         const part = normalized.parts[i];
         this.db.run(
-          "INSERT INTO message_parts(message_id, idx, mime, content, name) VALUES (?, ?, ?, ?, ?)",
-          id, i, part.mime, part.content, part.name ?? null,
+          "INSERT INTO message_parts(message_id, idx, mime, content, name, piece_group) VALUES (?, ?, ?, ?, ?, ?)",
+          id, i, part.mime, part.content, part.name ?? null, part.pieceGroup ?? null,
         );
       }
       this.db.run("INSERT OR IGNORE INTO room_daily(day, room, human_id) VALUES (?, ?, ?)", day, room, humanId);
@@ -1562,7 +1636,7 @@ export class Store {
   }
 
   applyDraftEdit(text: string, at: number, del: number, ins: string): string | null {
-    if (typeof ins !== "string" || text.length + ins.length - del > 500) return null;
+    if (typeof ins !== "string" || text.length + ins.length - del > 65536) return null;
     return applyEdit(text, at, del, ins);
   }
 
@@ -1711,8 +1785,8 @@ export class Store {
       id = Number(this.db.all<{ id: number }>("SELECT last_insert_rowid() AS id")[0]!.id);
       for (let i = 0; i < parts.length; i++) {
         this.db.run(
-          "INSERT INTO post_parts(post_id, idx, mime, content, name) VALUES (?, ?, ?, ?, ?)",
-          id, i, parts[i].mime, parts[i].content, parts[i].name ?? null,
+          "INSERT INTO post_parts(post_id, idx, mime, content, name, piece_group) VALUES (?, ?, ?, ?, ?, ?)",
+          id, i, parts[i].mime, parts[i].content, parts[i].name ?? null, parts[i].pieceGroup ?? null,
         );
       }
     });
@@ -1739,17 +1813,24 @@ export class Store {
     const byPost = new Map<number, PostPart[]>();
     if (!posts.length) return byPost;
     const placeholders = posts.map(() => "?").join(",");
-    const rows = this.db.all<{ post_id: number; mime: string; content: string; name: string | null }>(
-      `SELECT post_id, mime, content, name FROM post_parts
+    const rows = this.db.all<{ post_id: number; mime: string; content: string; name: string | null; piece_group: number | null }>(
+      `SELECT post_id, mime, content, name, piece_group FROM post_parts
        WHERE post_id IN (${placeholders}) ORDER BY post_id ASC, idx ASC`,
       ...posts.map((p) => p.id),
     );
+    const rawByPost = new Map<number, { mime: string; content: string; name: string | null; piece_group: number | null }[]>();
     for (const row of rows) {
-      const part: PostPart = { mime: row.mime, mimeType: row.mime, content: row.content };
-      if (row.name) part.name = row.name;
-      const list = byPost.get(row.post_id);
-      if (list) list.push(part);
-      else byPost.set(row.post_id, [part]);
+      const list = rawByPost.get(row.post_id) ?? [];
+      list.push(row);
+      rawByPost.set(row.post_id, list);
+    }
+    for (const [postId, grouped] of rawByPost) {
+      const parts: PostPart[] = reassembleParts(grouped).map((part) => {
+        const out: PostPart = { mime: part.mime, mimeType: part.mime, content: part.content };
+        if (part.name) out.name = part.name;
+        return out;
+      });
+      byPost.set(postId, parts);
     }
     for (const post of posts) {
       const existing = byPost.get(post.id);
@@ -2005,8 +2086,8 @@ export class Store {
       id = Number(this.db.all<{ id: number }>("SELECT last_insert_rowid() AS id")[0]!.id);
       for (let i = 0; i < parts.length; i++) {
         this.db.run(
-          "INSERT INTO post_parts(post_id, idx, mime, content, name) VALUES (?, ?, ?, ?, ?)",
-          id, i, parts[i].mime, parts[i].content, parts[i].name ?? null,
+          "INSERT INTO post_parts(post_id, idx, mime, content, name, piece_group) VALUES (?, ?, ?, ?, ?, ?)",
+          id, i, parts[i].mime, parts[i].content, parts[i].name ?? null, parts[i].pieceGroup ?? null,
         );
       }
     });
@@ -2036,13 +2117,18 @@ export class Store {
       )[0];
       if (locked && locked.delta < 0) this.credit(humanId, -locked.delta, "engagement_release", "m:" + String(messageId) + ":like", now);
     } else if (!existing) {
-      const body = kind === "reply" || kind === "quote" ? String(text || "").slice(0, 500) : null;
+      const body = kind === "reply" || kind === "quote" ? String(text || "") : null;
       if ((kind === "reply" || kind === "quote") && !String(text || "").trim()) return { ok: false, reason: "length" };
       this.db.run(
         "INSERT OR IGNORE INTO message_vouches(message_id, human_id, kind, text, created_at) VALUES (?, ?, ?, ?, ?)",
         messageId, humanId, kind, body, now,
       );
       if (this.balance(humanId) > 0) this.debit(humanId, 1, "engagement_vouch", "m:" + String(messageId) + ":" + kind, now);
+    } else if (existing && (kind === "reply" || kind === "quote") && String(text || "").trim()) {
+      this.db.run(
+        "UPDATE message_vouches SET text = ?, created_at = ? WHERE message_id = ? AND human_id = ? AND kind = ?",
+        String(text || ""), now, messageId, humanId, kind,
+      );
     }
     const counts = { likes: 0, replies: 0, reposts: 0, quotes: 0, liked: false, replied: false, reposted: false, quoted: false };
     const rows = this.db.all<{ human_id: string; kind: string }>(
