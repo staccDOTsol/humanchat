@@ -293,10 +293,9 @@ export class Store {
       this.db.run("ALTER TABLE vouch_codes ADD COLUMN uses_count INTEGER NOT NULL DEFAULT 0");
       addedUsesCount = true;
     }
-    if (addedUsesCount) {
-      // Old single-use codes recorded only used_at. Mark those rows as fully used.
-      this.db.run("UPDATE vouch_codes SET uses_count = 1 WHERE used_at IS NOT NULL AND uses_count = 0");
-    }
+    // Old single-use codes recorded only used_at. A used_at stamp means the code is spent,
+    // including rows whose uses_count column was added earlier without this backfill.
+    this.db.run("UPDATE vouch_codes SET uses_count = CASE WHEN max_uses > uses_count THEN max_uses ELSE uses_count END WHERE used_at IS NOT NULL AND uses_count < max_uses");
   }
 
   private ensurePostEngageColumns(): void {
@@ -541,6 +540,7 @@ export class Store {
     const maxUses = Number(row.max_uses ?? 1);
     const usesCount = Number(row.uses_count ?? 0);
     if (usesCount >= maxUses) return null;
+    if (row.used_at !== null) return null;
     const voucher = this.human(row.voucher_id);
     if (!voucher || (voucher.status !== "proven" && voucher.status !== "probation") || voucher.frozen) return null;
     return { kind: "vouch", voucherId: row.voucher_id };
@@ -1042,7 +1042,7 @@ export class Store {
            SET uses_count = uses_count + 1,
                used_by = ?,
                used_at = CASE WHEN uses_count + 1 >= max_uses THEN ? ELSE used_at END
-           WHERE code_hash = ? AND lock_state = 'locked' AND expires_at > ? AND uses_count < max_uses`,
+           WHERE code_hash = ? AND lock_state = 'locked' AND expires_at > ? AND uses_count < max_uses AND used_at IS NULL`,
           p.humanId, now, p.codeHash, now,
         );
         if (n !== 1) throw new StoreError("code_used");
