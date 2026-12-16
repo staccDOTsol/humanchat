@@ -301,10 +301,19 @@ export class Store {
     }
   }
 
+  founderSlotOpen(codeHash: string): boolean {
+    if (!this.cfg.founderCodeHash || !ctEqual(codeHash, this.cfg.founderCodeHash)) return false;
+    const used = this.db.all<{ v: string }>("SELECT v FROM meta WHERE k = 'founder_used'")[0]?.v === "1";
+    if (!used) return true;
+    const usedHash = this.db.all<{ v: string }>("SELECT v FROM meta WHERE k = 'founder_used_hash'")[0]?.v ?? "";
+    // A founder code that has not itself been recorded as used can open the slot once,
+    // including the current code after an earlier founder account was already created.
+    return usedHash !== this.cfg.founderCodeHash;
+  }
+
   validateCodeHash(codeHash: string, now: number): { kind: "founder" } | { kind: "vouch"; voucherId: string } | null {
-    if (this.cfg.founderCodeHash && ctEqual(codeHash, this.cfg.founderCodeHash)) {
-      const used = this.db.all<{ v: string }>("SELECT v FROM meta WHERE k = 'founder_used'")[0]?.v === "1";
-      if (!used) return { kind: "founder" };
+    if (this.founderSlotOpen(codeHash)) {
+      return { kind: "founder" };
     }
     const row = this.db.all<{ voucher_id: string; lock_state: string; used_at: number | null; expires_at: number }>(
       "SELECT voucher_id, lock_state, used_at, expires_at FROM vouch_codes WHERE code_hash = ?",
@@ -767,10 +776,9 @@ export class Store {
       const now = p.now;
       if (!this.consumeChallenge(p.challenge, "register", now)) throw new StoreError("challenge_used");
       if (p.founder) {
-        const used = this.db.all<{ v: string }>("SELECT v FROM meta WHERE k = 'founder_used'")[0]?.v === "1";
-        if (used) throw new StoreError("founder_used");
-        if (!this.cfg.founderCodeHash || !ctEqual(p.codeHash, this.cfg.founderCodeHash)) throw new StoreError("invalid_code");
+        if (!this.founderSlotOpen(p.codeHash)) throw new StoreError("founder_used");
         this.db.run("INSERT OR REPLACE INTO meta(k, v) VALUES ('founder_used', '1')");
+        this.db.run("INSERT OR REPLACE INTO meta(k, v) VALUES ('founder_used_hash', ?)", p.codeHash);
       } else {
         const valid = this.validateCodeHash(p.codeHash, now);
         if (!valid || valid.kind !== "vouch") throw new StoreError("code_used");
