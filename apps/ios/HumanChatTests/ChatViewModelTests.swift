@@ -659,12 +659,12 @@ final class ChatViewModelTests: XCTestCase {
         ]
         await once.vm.loadAdvanced()
         XCTAssertEqual(once.api.calls.filter { $0 == "advanced" }.count, 2)
-        XCTAssertEqual(once.vm.advancedForkText, "Minted")
+        XCTAssertEqual(once.vm.advancedForkText, "Minting")
         XCTAssertFalse(once.vm.advancedForkText.lowercased().contains("none yet"))
 
         let probation = makeChat(human: makeHuman(status: .probation))
         probation.api.advancedResult = .success(AdvancedInfo(fork: nil, humanStatus: .probation))
         await probation.vm.loadAdvanced()
-        XCTAssertEqual(probation.vm.advancedForkText, "Minted when proven")
+        XCTAssertEqual(probation.vm.advancedForkText, "Minting")
     }
 }

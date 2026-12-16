@@ -112,19 +112,25 @@ struct ChatView: View {
                 .accessibilityIdentifier("chat-presale-state")
 
             HStack(spacing: 6) {
-                TextField("1", text: $vm.inviteUsesText)
-                    .keyboardType(.numberPad)
-                    .multilineTextAlignment(.center)
-                    .font(Theme.secondaryButton)
-                    .foregroundStyle(Theme.text)
-                    .tint(Theme.accent)
-                    .frame(width: 56)
-                    .frame(minHeight: 44)
-                    .background(Theme.panel)
-                    .clipShape(RoundedRectangle(cornerRadius: Theme.radius))
-                    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.line, lineWidth: 1))
-                    .accessibilityLabel("Invite uses")
-                    .accessibilityIdentifier("invite-uses")
+                VStack(spacing: 2) {
+                    TextField("1", text: $vm.inviteUsesText)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.center)
+                        .font(Theme.secondaryButton)
+                        .foregroundStyle(Theme.text)
+                        .tint(Theme.accent)
+                        .frame(width: 56)
+                        .frame(minHeight: 44)
+                        .background(Theme.panel)
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.radius))
+                        .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.line, lineWidth: 1))
+                        .accessibilityLabel("Invite uses")
+                        .accessibilityIdentifier("invite-uses")
+                    Text("Uses")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.muted)
+                        .accessibilityIdentifier("invite-uses-label")
+                }
                 SecondaryButton(title: "Invite a friend", disabled: vm.vouchDisabled) {
                     vm.makeInvite()
                 }

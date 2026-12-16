@@ -132,6 +132,39 @@ final class FeedViewModelTests: XCTestCase {
         XCTAssertEqual(h.vm.text, "")
     }
 
+    func testQuoteAndReplyOnRepostTargetOriginalPost() async {
+        let h = makeFeed()
+        let embedded = Embed(
+            id: 5,
+            author: "u1",
+            name: "Brave Fox 321",
+            text: "original",
+            at: 1000,
+            parts: [PostPart(mime: "text/plain", content: "original")]
+        )
+        let repost = Post(
+            id: 99,
+            author: "u2",
+            name: "Bright Lark 808",
+            repostOf: 5,
+            repost: embedded
+        )
+        XCTAssertEqual(FeedViewModel.targetId(for: repost), 5)
+        XCTAssertEqual(FeedViewModel.targetId(for: Post(id: 7)), 7)
+
+        h.api.postFeedResult = .success(Post(id: 24, quoteOf: 5))
+        h.vm.startQuote(repost)
+        XCTAssertEqual(h.vm.quoteTarget?.id, 5)
+        XCTAssertEqual(h.vm.quoteTarget?.allParts, [PostPart(mime: "text/plain", content: "original")])
+        h.vm.text = "my take"
+        h.vm.submitPost()
+        let done = await waitUntil { h.api.feedPostCalls.count == 1 && !h.vm.busy }
+        XCTAssertTrue(done)
+        let call = try? XCTUnwrap(h.api.feedPostCalls.first)
+        XCTAssertEqual(call?.quoteOf, 5)
+        XCTAssertNil(call?.repostOf)
+    }
+
     func testPollingRefreshesFeedAndMe() async {
         let h = makeFeed()
         let api = h.api

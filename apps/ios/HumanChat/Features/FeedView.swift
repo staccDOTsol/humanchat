@@ -245,9 +245,10 @@ private struct FeedPostRow: View {
                 }
             }
 
+            let targetId = FeedViewModel.targetId(for: post)
             HStack(spacing: 6) {
                 SecondaryButton(title: "Reply", disabled: false) {
-                    vm.toggleReply(to: post.id)
+                    vm.toggleReply(to: targetId)
                 }
                 .accessibilityIdentifier("post-reply-\(post.id)")
                 SecondaryButton(title: "Repost \(post.repostCount ?? 0)", disabled: vm.busy) {
@@ -260,7 +261,7 @@ private struct FeedPostRow: View {
                 .accessibilityIdentifier("post-quote-\(post.id)")
             }
 
-            if vm.replyTargetId == post.id {
+            if vm.replyTargetId == targetId {
                 HStack(spacing: 8) {
                     TextField("Write a reply", text: $vm.replyText)
                         .font(.system(size: 15))
@@ -268,7 +269,7 @@ private struct FeedPostRow: View {
                         .tint(Theme.accent)
                         .autocorrectionDisabled()
                         .submitLabel(.send)
-                        .onSubmit { vm.sendReply(to: post.id) }
+                        .onSubmit { vm.sendReply(to: targetId) }
                         .padding(.horizontal, 10)
                         .frame(minHeight: 40)
                         .background(Theme.bg.opacity(0.6))
@@ -279,7 +280,7 @@ private struct FeedPostRow: View {
                         title: "Send",
                         disabled: vm.replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || vm.busy
                     ) {
-                        vm.sendReply(to: post.id)
+                        vm.sendReply(to: targetId)
                     }
                     .accessibilityIdentifier("post-reply-send-\(post.id)")
                 }

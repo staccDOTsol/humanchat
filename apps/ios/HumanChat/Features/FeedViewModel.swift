@@ -228,8 +228,27 @@ final class FeedViewModel: ObservableObject {
         }
     }
 
+    static func targetId(for post: Post) -> Int {
+        post.repostOf ?? post.id
+    }
+
     func startQuote(_ post: Post) {
-        quoteTarget = post
+        guard let repostOf = post.repostOf else {
+            quoteTarget = post
+            return
+        }
+        if let embedded = post.repost {
+            quoteTarget = Post(
+                id: repostOf,
+                author: embedded.author,
+                name: embedded.name,
+                text: embedded.text,
+                at: embedded.at,
+                parts: embedded.parts
+            )
+        } else {
+            quoteTarget = Post(id: repostOf)
+        }
     }
 
     func cancelQuote() {

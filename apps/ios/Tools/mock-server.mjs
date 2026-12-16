@@ -97,6 +97,19 @@ function feedEmbed(post) {
   };
 }
 
+function originalPostId(id, all = feedPosts) {
+  if (id == null) return id;
+  const seen = new Set();
+  let current = all.find((p) => p.id === id);
+  while (current && current.repostOf != null && !seen.has(current.id)) {
+    seen.add(current.id);
+    const next = all.find((p) => p.id === current.repostOf);
+    if (!next) return current.repostOf;
+    current = next;
+  }
+  return current ? current.id : id;
+}
+
 function serializeFeedPost(post, all = feedPosts) {
   const out = {
     id: post.id,
@@ -106,23 +119,25 @@ function serializeFeedPost(post, all = feedPosts) {
     at: post.at,
     parts: post.parts || [],
   };
-  if (post.parentId != null) out.parentId = post.parentId;
+  if (post.parentId != null) out.parentId = originalPostId(post.parentId, all);
   const replies = all
-    .filter((p) => p.parentId === post.id)
+    .filter((p) => originalPostId(p.parentId, all) === post.id)
     .sort((a, b) => a.at - b.at || a.id - b.id)
     .map((reply) => serializeFeedPost(reply, all));
   if (replies.length) out.replies = replies;
   if (post.repostOf != null) {
-    out.repostOf = post.repostOf;
-    const original = all.find((p) => p.id === post.repostOf);
+    const repostOf = originalPostId(post.repostOf, all);
+    out.repostOf = repostOf;
+    const original = all.find((p) => p.id === repostOf);
     if (original) out.repost = feedEmbed(original);
   }
   if (post.quoteOf != null) {
-    out.quoteOf = post.quoteOf;
-    const original = all.find((p) => p.id === post.quoteOf);
+    const quoteOf = originalPostId(post.quoteOf, all);
+    out.quoteOf = quoteOf;
+    const original = all.find((p) => p.id === quoteOf);
     if (original) out.quote = feedEmbed(original);
   }
-  out.repostCount = all.filter((p) => p.repostOf === post.id).length;
+  out.repostCount = all.filter((p) => originalPostId(p.repostOf, all) === post.id).length;
   return out;
 }
 
@@ -200,7 +215,7 @@ function advancedFor(user) {
     fork: proven
       ? { commitment: "9f2c4e7a1b3d5f60a8c2e4b6d8f0a2c4e6b8d0f2a4c6e8b0d2f4a6c8e0b2d4f6", status: "active" }
       : null,
-    balance: Math.max(0, (user.standing || 0) * 10),
+    balance: Math.max(0, user.standing || 0),
     vouches: {
       created: user.vouchesCreated || 0,
       used: user.vouchesUsed || 0,
@@ -342,9 +357,9 @@ const server = http.createServer(async (req, res) => {
             parts.unshift({ mime: "text/plain", content: body.text });
           }
         }
-        const parentId = Number.isInteger(body.parentId) ? body.parentId : null;
-        const repostOf = Number.isInteger(body.repostOf) ? body.repostOf : null;
-        const quoteOf = Number.isInteger(body.quoteOf) ? body.quoteOf : null;
+        const parentId = Number.isInteger(body.parentId) ? originalPostId(body.parentId) : null;
+        const repostOf = Number.isInteger(body.repostOf) ? originalPostId(body.repostOf) : null;
+        const quoteOf = Number.isInteger(body.quoteOf) ? originalPostId(body.quoteOf) : null;
         if (parentId != null && !feedPosts.some((post) => post.id === parentId)) {
           return sendJson(res, 400, { ok: false, error: "not_found" });
         }

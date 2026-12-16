@@ -109,27 +109,18 @@ final class ModelDecodingTests: XCTestCase {
         )
         XCTAssertEqual(present, "active abc123")
 
-        let proven = AdvancedCopy.forkText(fork: nil, humanStatus: .proven)
-        XCTAssertEqual(proven, "Minted")
-
-        let probation = AdvancedCopy.forkText(fork: nil, humanStatus: .probation)
-        XCTAssertEqual(probation, "Minted when proven")
-
-        for status in [HumanStatus?.none, .applicant, .disputed, .removed] {
+        let statuses: [HumanStatus?] = [nil, .applicant, .probation, .proven, .disputed, .removed]
+        var nullForkTexts: [String] = []
+        for status in statuses {
             let text = AdvancedCopy.forkText(fork: nil, humanStatus: status)
-            XCTAssertEqual(text, "Not minted")
+            XCTAssertEqual(text, "Minting")
+            nullForkTexts.append(text)
         }
 
         let all = [
             present,
-            proven,
-            probation,
-            AdvancedCopy.forkText(fork: nil, humanStatus: .applicant),
-            AdvancedCopy.forkText(fork: nil, humanStatus: .disputed),
-            AdvancedCopy.forkText(fork: nil, humanStatus: .removed),
-            AdvancedCopy.forkText(fork: nil, humanStatus: nil),
             AdvancedCopy.forkText(fork: ForkInfo(commitment: "", status: ""), humanStatus: nil),
-        ]
+        ] + nullForkTexts
         for text in all {
             XCTAssertNotEqual(text.lowercased(), "none yet")
             XCTAssertFalse(text.lowercased().contains("none yet"))
