@@ -1785,15 +1785,25 @@ export class Store {
       const voucherRows = this.db.all<{ id: string; voucher_id: string | null }>("SELECT id, voucher_id FROM humans");
       const voucherOf = new Map<string, string | null>();
       for (const row of voucherRows) voucherOf.set(row.id, row.voucher_id);
+      const engaged = new Map<number, number>();
+      const engageRows = this.db.all<{ id: number; n: number }>(
+        `SELECT target AS id, COUNT(*) AS n FROM (
+           SELECT post_id AS target FROM likes
+           UNION ALL
+           SELECT parent_id AS target FROM posts WHERE parent_id IS NOT NULL
+           UNION ALL
+           SELECT repost_of AS target FROM posts WHERE repost_of IS NOT NULL
+           UNION ALL
+           SELECT quote_of AS target FROM posts WHERE quote_of IS NOT NULL
+         ) GROUP BY target`,
+      );
+      for (const row of engageRows) engaged.set(Number(row.id), Number(row.n ?? 0));
       const kept = ranked.filter((post) => {
-        if (post.author === "radio") return true;
         if (viewerId && post.author === viewerId) return true;
         const voucherId = voucherOf.get(post.author) ?? null;
         const founder = post.author !== "radio" && voucherId === null;
         if (founder || (typeof voucherId === "string" && voucherId.length > 0)) return true;
-        const replies = (repliesByParent.get(post.id) || []).length;
-        const likes = likeCounts.get(post.id) ?? 0;
-        return replies + likes > 0;
+        return (engaged.get(post.id) ?? 0) > 0;
       });
       ranked = kept;
     }
