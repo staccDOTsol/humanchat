@@ -236,7 +236,47 @@ export class Store {
       forkSecret: cfg.forkSecret ?? "",
     };
     this.cap = this.cfg.presaleCap;
+
     db.execScript(SCHEMA);
+    this.ensureRadioFirstPost();
+  }
+
+
+  private ensureRadioFirstPost(): void {
+    const stream = "https://fullstacc.fun/stream";
+    const now = Date.now();
+    const existing = this.db.all<{ id: string }>("SELECT id FROM humans WHERE id = ?", "radio")[0];
+    if (!existing) {
+      this.db.run(
+        "INSERT INTO humans(id, name, status, join_code_hash, ip_prefix, created_at, admitted_at, proven_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "radio", "FullStacc Radio", "proven", "radio", "", now, now, now,
+      );
+    }
+    const msg = this.db.all<{ id: number }>(
+      "SELECT id FROM messages WHERE room = ? AND human_id = ? AND text = ? LIMIT 1",
+      "lounge", "radio", stream,
+    )[0];
+    if (!msg) {
+      this.db.run(
+        "INSERT INTO messages(room, human_id, name, text, created_at) VALUES (?, ?, ?, ?, ?)",
+        "lounge", "radio", "FullStacc Radio", stream, now,
+      );
+    }
+    const post = this.db.all<{ id: number }>(
+      "SELECT id FROM posts WHERE human_id = ? AND text = ? AND parent_id IS NULL LIMIT 1",
+      "radio", stream,
+    )[0];
+    if (!post) {
+      this.db.run(
+        "INSERT INTO posts(human_id, parent_id, text, created_at) VALUES (?, ?, ?, ?)",
+        "radio", null, stream, now,
+      );
+      const id = Number(this.db.all<{ id: number }>("SELECT last_insert_rowid() AS id")[0]!.id);
+      this.db.run(
+        "INSERT INTO post_parts(post_id, idx, mime, content) VALUES (?, ?, ?, ?)",
+        id, 0, "text/plain", stream,
+      );
+    }
   }
 
   drainKicked(): string[] {
@@ -1026,7 +1066,18 @@ export class Store {
       "SELECT id, room, human_id, name, text, created_at FROM messages WHERE room = ? ORDER BY id DESC LIMIT 200", room,
     );
     if (readerId) this.recordRoomReader(readerId, room);
-    return rows.reverse().map((r) => ({ id: r.id, room: r.room, author: r.human_id, name: r.name, text: r.text, at: r.created_at }));
+    const mapped = rows.reverse().map((r) => ({ id: r.id, room: r.room, author: r.human_id, name: r.name, text: r.text, at: r.created_at }));
+    if (room !== "lounge") return mapped;
+    const stream = "https://fullstacc.fun/stream";
+    const radio = mapped.find((m) => m.author === "radio" && m.text === stream);
+    const rest = mapped.filter((m) => !(m.author === "radio" && m.text === stream));
+    if (radio) return [radio, ...rest];
+    const stored = this.db.all<{ id: number; created_at: number }>(
+      "SELECT id, created_at FROM messages WHERE room = ? AND human_id = ? AND text = ? LIMIT 1",
+      "lounge", "radio", stream,
+    )[0];
+    if (!stored) return mapped;
+    return [{ id: stored.id, room: "lounge", author: "radio", name: "FullStacc Radio", text: stream, at: stored.created_at }, ...rest];
   }
 
   addMessage(humanId: string, room: string, text: string, now: number): { ok: true; message: { id: number; room: string; author: string; name: string; text: string; at: number } } | { ok: false; reason: string } {
@@ -1045,8 +1096,8 @@ export class Store {
       this.db.run("INSERT OR IGNORE INTO room_daily(day, room, human_id) VALUES (?, ?, ?)", day, room, humanId);
       this.recordRoomReader(humanId, room);
       this.db.run(
-        "DELETE FROM messages WHERE room = ? AND id NOT IN (SELECT id FROM messages WHERE room = ? ORDER BY id DESC LIMIT 200)",
-        room, room,
+        "DELETE FROM messages WHERE room = ? AND human_id != ? AND id NOT IN (SELECT id FROM messages WHERE room = ? ORDER BY id DESC LIMIT 200)",
+        room, "radio", room,
       );
       this.earnForDay(day, now);
     });
@@ -1224,6 +1275,21 @@ export class Store {
         else repliesByParent.set(r.parent_id, [reply]);
       }
     }
+    const stream = "https://fullstacc.fun/stream";
+    const radioIndex = ranked.findIndex((p) => p.author === "radio" && p.text === stream);
+    if (radioIndex > 0) {
+      const [radioPost] = ranked.splice(radioIndex, 1);
+      ranked.unshift(radioPost);
+    } else if (radioIndex < 0) {
+      const stored = this.db.all<{ id: number; author: string; name: string; text: string; created_at: number }>(
+        `SELECT p.id, p.human_id AS author, h.name, p.text, p.created_at
+         FROM posts p JOIN humans h ON h.id = p.human_id
+         WHERE p.parent_id IS NULL AND p.human_id = ? AND p.text = ? LIMIT 1`,
+        "radio", stream,
+      )[0];
+      if (stored) ranked.unshift({ ...stored, degree: 0 } as typeof ranked[number]);
+    }
+    const partsByPostPinned = this.partsForPosts(ranked);
     return ranked.map((p) => ({
       id: p.id,
       author: p.author,
@@ -1231,7 +1297,7 @@ export class Store {
       text: p.text,
       at: p.created_at,
       degree: p.degree,
-      parts: partsByPost.get(p.id) ?? [],
+      parts: partsByPostPinned.get(p.id) ?? partsByPost.get(p.id) ?? [],
       replies: repliesByParent.get(p.id) ?? [],
     }));
   }

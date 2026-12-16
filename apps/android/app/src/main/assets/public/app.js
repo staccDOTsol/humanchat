@@ -507,7 +507,7 @@
     setMsg("interview-status", "Starting...");
     setDots("pending");
     loadMe().then(function (human) {
-      if (!human) { location.href = "/login"; return; }
+      if (!human) { setMsg("interview-status", "Sign in to take the interview."); return; }
       if (human.status === "removed") { show("gone"); return; }
       if (human.status === "disputed" && !human.fresh) { location.href = "/dispute"; return; }
       if (human.status === "probation" || human.status === "proven") { location.href = "/chat"; return; }
@@ -594,7 +594,7 @@
     setBusy(el("dispute-start"), false, "Start check");
     setMsg("dispute-msg", "");
     loadMe().then(function (human) {
-      if (!human) { location.href = "/login"; return; }
+      if (!human) { setMsg("dispute-msg", "Sign in to continue."); return; }
       if (human.status === "removed") show("gone");
       else if (human.status !== "disputed") routeByStatus(human.status);
     });
@@ -628,6 +628,7 @@
     li.className = own ? "msg own" : "msg";
     li.setAttribute("data-testid", "chat-message");
     li.setAttribute("data-message-id", String(msg.id));
+    li.id = "message-" + String(msg.id);
     var top = document.createElement("div");
     top.className = "msg-top";
     var avatar = document.createElement("span");
@@ -664,14 +665,34 @@
       });
       top.appendChild(flag);
     }
-    var text = document.createElement("span");
-    text.className = "msg-text";
-    text.setAttribute("data-testid", "chat-message-text");
-    text.textContent = msg.text;
+    var msgLink = document.createElement("a");
+    msgLink.className = "msg-link";
+    msgLink.href = "/chat/" + encodeURIComponent(msg.room || chatRoom || "lounge") + "/m/" + String(msg.id);
+    msgLink.textContent = "Link";
+    msgLink.setAttribute("data-testid", "chat-message-link");
+    top.appendChild(msgLink);
     li.appendChild(top);
-    li.appendChild(text);
+    if (msg.text === "https://fullstacc.fun/stream") {
+      var radio = document.createElement("audio");
+      radio.className = "msg-radio";
+      radio.setAttribute("data-testid", "first-radio-player");
+      radio.controls = true;
+      radio.preload = "none";
+      radio.src = "https://fullstacc.fun/stream";
+      li.appendChild(radio);
+    } else {
+      var text = document.createElement("span");
+      text.className = "msg-text";
+      text.setAttribute("data-testid", "chat-message-text");
+      text.textContent = msg.text;
+      li.appendChild(text);
+    }
     list.appendChild(li);
-    while (list.children.length > 200) list.removeChild(list.firstChild);
+    while (list.children.length > 200) {
+      var drop = list.firstChild;
+      if (drop && drop.querySelector && drop.querySelector('[data-testid="first-radio-player"]') && list.children.length > 1) drop = list.children[1];
+      list.removeChild(drop);
+    }
     list.scrollTop = list.scrollHeight;
   }
 
@@ -680,6 +701,13 @@
     while (container.firstChild) container.removeChild(container.firstChild);
     setEmptyState(!list || list.length === 0);
     for (var i = 0; i < list.length; i++) appendMessage(list[i]);
+    var msgMatch = location.pathname.match(/^\/chat\/[a-z0-9-]{1,32}\/m\/(\d+)/);
+    var hashMatch = location.hash.match(/^#message-(\d+)/);
+    var mid = msgMatch ? msgMatch[1] : (hashMatch ? hashMatch[1] : "");
+    if (mid) {
+      var target = document.getElementById("message-" + mid);
+      if (target && target.scrollIntoView) target.scrollIntoView();
+    }
   }
 
   function applyProfile(human) {
@@ -829,11 +857,11 @@
   function startDoors() {
     show("loading");
     loadMe().then(function (human) {
-      if (!human) { location.href = "/login"; return; }
+      if (!human) { showDoorsDenied(); return; }
       if (human.status === "removed") { show("gone"); return; }
       if (human.status === "proven") { showDoors(human); return; }
       showDoorsDenied();
-    });
+    }).catch(function () { showDoorsDenied(); });
   }
 
 
@@ -844,7 +872,9 @@
       return;
     }
     if (!chatWs || chatWs.readyState !== 1) {
-      setMsg("chat-msg", "Chat is reconnecting. Try again.", true);
+      var roomPath = "/chat/" + encodeURIComponent(room);
+      if (location.pathname.indexOf(roomPath) !== 0) history.pushState({}, "", roomPath);
+      showPublicChat(room);
       return;
     }
     chatWs.send(JSON.stringify({ type: "join", room: room }));
@@ -862,6 +892,8 @@
       if (data.type === "ready") {
         chatRoom = data.room || "lounge";
         el("chat-room").textContent = chatRoom;
+        var wanted = roomFromPath();
+        if (wanted && wanted !== chatRoom) joinRoom(wanted);
         el("chat-name").textContent = data.you.name;
         el("chat-standing").textContent = String(data.you.standing);
         el("chat-input").disabled = false;
@@ -874,6 +906,8 @@
       } else if (data.type === "joined") {
         chatRoom = data.room;
         el("chat-room").textContent = chatRoom;
+        var roomPath = "/chat/" + encodeURIComponent(chatRoom);
+        if (location.pathname !== roomPath) history.pushState({}, "", roomPath);
         renderMessages(data.messages || []);
       } else if (data.type === "message") {
         appendMessage(data.message);
@@ -935,18 +969,41 @@
     ws.onerror = function () {};
   }
 
+  function roomFromPath() {
+    var path = location.pathname;
+    if (path.indexOf("/chat/") === 0) {
+      var room = decodeURIComponent(path.slice(6)).split("/")[0].trim().toLowerCase();
+      if (/^[a-z0-9-]{1,32}$/.test(room)) return room;
+    }
+    return "lounge";
+  }
+
+  function showPublicChat(room) {
+    el("chat-name").textContent = "Guest";
+    el("chat-input").disabled = true;
+    el("chat-send").disabled = true;
+    api("/api/chat?room=" + encodeURIComponent(room)).then(function (data) {
+      chatRoom = data.room || room;
+      el("chat-room").textContent = chatRoom;
+      renderMessages(data.messages || []);
+    }).catch(function () {
+      setMsg("chat-msg", "Could not load this room.", true);
+    });
+  }
+
   function startChat() {
     show("chat");
     el("chat-input").disabled = true;
     el("chat-send").disabled = true;
     setMsg("chat-msg", "");
+    var room = roomFromPath();
     loadMe().then(function (human) {
-      if (!human) { location.href = "/login"; return; }
+      if (!human) { showPublicChat(room); return; }
       if (human.status === "removed") { show("gone"); return; }
-      if (human.status !== "probation" && human.status !== "proven") { routeByStatus(human.status); return; }
+      if (human.status !== "probation" && human.status !== "proven") { showPublicChat(room); return; }
       applyProfile(human);
       connectChat();
-    });
+    }).catch(function () { showPublicChat(room); });
   }
 
   function doReauthInChat() {
@@ -1233,7 +1290,15 @@
     var textClass = isReply ? "feed-reply-text" : "feed-post-text";
     var textTestId = isReply ? "feed-reply-text" : "feed-post-text";
     if (!list.length) {
-      if (fallbackText) {
+      if (fallbackText === "https://fullstacc.fun/stream") {
+        var radioFallback = document.createElement("audio");
+        radioFallback.className = "feed-part-audio";
+        radioFallback.setAttribute("data-testid", "first-radio-player");
+        radioFallback.controls = true;
+        radioFallback.preload = "none";
+        radioFallback.src = "https://fullstacc.fun/stream";
+        parent.appendChild(radioFallback);
+      } else if (fallbackText) {
         var plain = document.createElement("span");
         plain.className = textClass;
         plain.setAttribute("data-testid", textTestId);
@@ -1249,7 +1314,15 @@
       var part = list[i] || {};
       var mime = String(part.mime || part.mimeType || "").toLowerCase();
       var content = typeof part.content === "string" ? part.content : "";
-      if (mime === "text/plain") {
+      if (mime === "text/plain" && content === "https://fullstacc.fun/stream") {
+        var radioPost = document.createElement("audio");
+        radioPost.className = "feed-part-audio";
+        radioPost.setAttribute("data-testid", "first-radio-player");
+        radioPost.controls = true;
+        radioPost.preload = "none";
+        radioPost.src = "https://fullstacc.fun/stream";
+        wrap.appendChild(radioPost);
+      } else if (mime === "text/plain") {
         var text = document.createElement("span");
         text.className = textClass;
         text.setAttribute("data-testid", textTestId);
@@ -1313,6 +1386,7 @@
     li.className = own ? "feed-post own" : "feed-post";
     li.setAttribute("data-testid", "feed-post");
     li.setAttribute("data-post-id", String(post.id));
+    li.id = "post-" + String(post.id);
 
     var top = document.createElement("div");
     top.className = "feed-post-top";
@@ -1346,6 +1420,12 @@
     replyBtn.setAttribute("aria-expanded", "false");
     replyBtn.textContent = "Reply";
     actions.appendChild(replyBtn);
+    var link = document.createElement("a");
+    link.className = "feed-post-link";
+    link.href = "/feed/" + String(post.id);
+    link.textContent = "Link";
+    link.setAttribute("data-testid", "feed-post-link");
+    actions.appendChild(link);
     li.appendChild(actions);
 
     var replies = post.replies || [];
@@ -1424,6 +1504,11 @@
     if (!posts) return;
     for (var i = 0; i < posts.length; i++) appendFeedPost(posts[i]);
     list.scrollTop = 0;
+    var postMatch = location.pathname.match(/^\/feed\/(\d+)/);
+    if (postMatch) {
+      var target = document.getElementById("post-" + postMatch[1]);
+      if (target && target.scrollIntoView) target.scrollIntoView();
+    }
   }
 
   function loadFeed() {
@@ -1436,7 +1521,7 @@
     }).catch(function (err) {
       el("feed-input").disabled = true;
       el("feed-post-btn").disabled = true;
-      if (err && err.status === 401) { location.href = "/login"; return; }
+      if (err && err.status === 401) { setMsg("feed-msg", "Could not load the feed.", true); return; }
       if (err && err.code === "not_allowed") {
         loadMe().then(function (human) { if (human) routeByStatus(human.status); });
         return;
@@ -1452,11 +1537,20 @@
     el("feed-post-btn").disabled = true;
     setMsg("feed-msg", "");
     loadMe().then(function (human) {
-      if (!human) { location.href = "/login"; return; }
-      if (human.status === "removed") { show("gone"); return; }
-      if (human.status !== "probation" && human.status !== "proven") { routeByStatus(human.status); return; }
-      el("feed-name").textContent = human.name;
-      el("feed-standing").textContent = String(human.standing);
+      if (human && human.status === "removed") { show("gone"); return; }
+      if (human) {
+        el("feed-name").textContent = human.name;
+        el("feed-standing").textContent = String(human.standing);
+      } else {
+        el("feed-name").textContent = "Guest";
+      }
+      var canPost = !!(human && (human.status === "probation" || human.status === "proven"));
+      el("feed-input").disabled = !canPost;
+      el("feed-post-btn").disabled = !canPost;
+      renderFeed([]);
+      loadFeed();
+    }).catch(function () {
+      el("feed-name").textContent = "Guest";
       renderFeed([]);
       loadFeed();
     });
@@ -1745,8 +1839,8 @@
     }
     if (path === "/interview") { startInterview(); return; }
     if (path === "/dispute") { showDispute(); return; }
-    if (path === "/chat") { startChat(); return; }
-    if (path === "/feed") { startFeed(); return; }
+    if (path === "/chat" || path.indexOf("/chat/") === 0) { startChat(); return; }
+    if (path === "/feed" || path.indexOf("/feed/") === 0) { startFeed(); return; }
     if (path === "/doors") { startDoors(); return; }
     loadMe().then(function (human) {
       if (human && human.status !== "removed") { routeByStatus(human.status); return; }

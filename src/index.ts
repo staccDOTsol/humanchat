@@ -302,10 +302,15 @@ export class Ledger implements DurableObject {
         case "GET /api/feed":
         case "GET /api/posts": {
           const sess = await this.sessionFrom(request, store, now);
-          if (!sess) return fail("auth", 401);
-          if (sess.human.status !== "probation" && sess.human.status !== "proven") return fail("not_allowed", 403);
           const preset = normalizeFeedPreset(new URL(request.url).searchParams.get("preset"));
-          return json({ ok: true, posts: store.feed(sess.human.id, 200, now, preset) });
+          const viewer = sess ? sess.human.id : "";
+          return json({ ok: true, posts: store.feed(viewer, 200, now, preset) });
+        }
+        case "GET /api/chat": {
+          const roomRaw = new URL(request.url).searchParams.get("room") || "lounge";
+          const room = roomRaw.trim().toLowerCase();
+          if (!/^[a-z0-9-]{1,32}$/.test(room)) return fail("room", 400);
+          return json({ ok: true, room, messages: store.history(room) });
         }
         case "POST /api/join/options": {
           const code = typeof body.code === "string" ? body.code.trim() : "";
@@ -1227,6 +1232,7 @@ function harden(res: Response): Response {
     "script-src 'self'",
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data:",
+    "media-src 'self' data: https://fullstacc.fun",
     "font-src 'self'",
     "connect-src 'self' ws: wss:",
     "manifest-src 'self'",
@@ -1290,7 +1296,7 @@ export default {
         headers: request.headers,
       })));
     }
-    if (path === "/" || path === "/login" || path === "/interview" || path === "/dispute" || path === "/chat" || path === "/feed" || path === "/doors" || path.startsWith("/v/")) {
+    if (path === "/" || path === "/login" || path === "/interview" || path === "/dispute" || path === "/chat" || path === "/feed" || path === "/doors" || path.startsWith("/v/") || path.startsWith("/chat/") || path.startsWith("/feed/")) {
       if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method Not Allowed", { status: 405 });
       const indexUrl = new URL("/index.html", url);
       return harden(await env.ASSETS.fetch(new Request(indexUrl.toString(), {
