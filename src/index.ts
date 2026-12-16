@@ -108,25 +108,6 @@ interface SessionInfo {
 
 
 
-/** QWEN-BTC index is sats per QWEN. Standing is priced as that many QWEN, arb'd to BTC. */
-async function vouchPowerBtc(balance: number): Promise<number | null> {
-  try {
-    const res = await fetch("https://aichat.fyi/graph/exchange.json?view=catalog", {
-      headers: { accept: "application/json" },
-    });
-    if (!res.ok) return null;
-    const data = await res.json() as { markets?: { symbol?: string; index_price?: number }[] };
-    const market = (data.markets ?? []).find((m) => m.symbol === "QWEN-BTC");
-    const satsPer = Number(market?.index_price);
-    if (!Number.isFinite(satsPer) || satsPer <= 0) return null;
-    const amount = Number(balance);
-    if (!Number.isFinite(amount)) return null;
-    return (amount * satsPer) / 100000000;
-  } catch {
-    return null;
-  }
-}
-
 function publicHuman(store: Store, h: Human, session?: SessionInfo | null, now = Date.now()): Record<string, unknown> {
   const active = store.latestActiveInterview(h.id);
   const dispute = h.status === "disputed" ? store.openDisputeFor(h.id) : null;
@@ -141,6 +122,7 @@ function publicHuman(store: Store, h: Human, session?: SessionInfo | null, now =
     balance: store.balance(h.id),
     power: store.vouchPower(h.id),
     vouchStake: stake,
+    standingRank: store.standingRank(h.id),
     rank: rankInfo.rank,
     players: rankInfo.players,
     vouchesReceived: rankInfo.vouchesReceived,
@@ -358,9 +340,7 @@ export class Ledger implements DurableObject {
         case "GET /api/advanced": {
           const sess = await this.sessionFrom(request, store, now);
           if (!sess) return fail("auth", 401);
-          const advanced = store.advancedFor(sess.human.id, now);
-          const powerBtc = await vouchPowerBtc(advanced.balance);
-          return json({ ok: true, ...advanced, powerBtc });
+          return json({ ok: true, ...store.advancedFor(sess.human.id, now) });
         }
         case "GET /api/feed":
         case "GET /api/posts": {
@@ -609,7 +589,12 @@ export class Ledger implements DurableObject {
           if (!sess) return fail("auth", 401);
           if (sess.human.status !== "proven" && sess.human.status !== "probation") return fail("proven_only", 403);
           const rawUses = body.uses;
-          const uses = rawUses === undefined || rawUses === null || rawUses === "" ? 1 : Number(rawUses);
+          let uses = 1;
+          if (rawUses !== undefined && rawUses !== null && rawUses !== "") {
+            if (typeof rawUses === "number") uses = rawUses;
+            else if (typeof rawUses === "string" && rawUses.trim() !== "") uses = Number(rawUses);
+            else return fail("uses", 400);
+          }
           if (!Number.isInteger(uses) || uses < 1 || uses > 1000000) return fail("uses", 400);
           const code = randomB64u(16);
           const res = store.createVouch(sess.human.id, sha256HexSync(code), now, uses);
@@ -787,6 +772,10 @@ export class Ledger implements DurableObject {
           name: sess.human.name,
           status: sess.human.status,
           standing: store.balance(sess.human.id),
+          power: store.vouchPower(sess.human.id),
+          standingRank: store.standingRank(sess.human.id),
+          rank: store.tournamentRank(sess.human.id).rank,
+          vouchStake: store.cfg.vouchStake > 0 ? store.cfg.vouchStake : 25,
           freshUntil: sess.freshUntil,
           fresh: sess.freshUntil > now,
         },

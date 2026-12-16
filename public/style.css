@@ -1052,6 +1052,8 @@ summary:focus-visible,
 .msg-name { font-size: 0.78rem; color: var(--muted); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .msg.own .msg-name { color: var(--accent); }
 .msg-time { font-size: 0.68rem; color: var(--muted); font-variant-numeric: tabular-nums; flex: 0 0 auto; }
+.msg-meta { display: flex; flex-wrap: wrap; gap: 2px 8px; font-size: 0.66rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.msg-meta span { white-space: nowrap; }
 .msg-text { overflow-wrap: anywhere; white-space: pre-wrap; font-size: 0.95rem; line-height: 1.45; color: var(--text); }
 .flag {
   min-height: 44px;

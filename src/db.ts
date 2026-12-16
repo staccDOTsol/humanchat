@@ -168,6 +168,7 @@ CREATE TABLE IF NOT EXISTS post_parts (
   idx INTEGER NOT NULL,
   mime TEXT NOT NULL,
   content TEXT NOT NULL,
+  name TEXT,
   PRIMARY KEY (post_id, idx)
 );
 CREATE INDEX IF NOT EXISTS idx_post_parts_post ON post_parts(post_id);

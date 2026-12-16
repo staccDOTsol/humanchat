@@ -672,6 +672,24 @@
     msgLink.setAttribute("data-testid", "chat-message-link");
     top.appendChild(msgLink);
     li.appendChild(top);
+    if (typeof msg.standing === "number" || typeof msg.power === "number" || msg.rank != null) {
+      var meta = document.createElement("div");
+      meta.className = "msg-meta";
+      meta.setAttribute("data-testid", "chat-message-meta");
+      var rankBit = document.createElement("span");
+      rankBit.setAttribute("data-testid", "chat-message-rank");
+      rankBit.textContent = msg.rank != null ? "rank " + String(msg.rank) : "unranked";
+      meta.appendChild(rankBit);
+      var standingBit = document.createElement("span");
+      standingBit.setAttribute("data-testid", "chat-message-standing");
+      standingBit.textContent = "standing " + String(typeof msg.standing === "number" ? msg.standing : 0);
+      meta.appendChild(standingBit);
+      var powerBit = document.createElement("span");
+      powerBit.setAttribute("data-testid", "chat-message-power");
+      powerBit.textContent = "power " + String(typeof msg.power === "number" ? msg.power : 0);
+      meta.appendChild(powerBit);
+      li.appendChild(meta);
+    }
     if (msg.text === "https://fullstacc.fun/stream") {
       var radio = document.createElement("audio");
       radio.className = "msg-radio";
@@ -722,19 +740,27 @@
     return Math.max(0, Math.floor(Number(human.standing || 0) / stake));
   }
 
+  function powerAffordText(power) {
+    return "You can invite " + String(power) + (power === 1 ? " person." : " people.");
+  }
+
   function applyProfile(human) {
     if (!human) return;
     me = human;
+    var power = powerFor(human);
+    var rank = human.standingRank != null ? human.standingRank : human.rank;
     setText("chat-name", human.name);
     setText("chat-standing", human.standing);
-    setText("chat-power", powerFor(human));
-    setText("chat-power-inline", powerFor(human));
-    setText("chat-invite-power", powerFor(human));
-    setText("chat-rank", human.rank ? "#" + String(human.rank) : "#–");
+    setText("chat-power", power);
+    setText("chat-power-inline", power);
+    setText("chat-power-people", powerAffordText(power));
+    setText("chat-invite-power", power);
+    setText("chat-invite-people", power === 1 ? "person" : "people");
+    setText("chat-rank", rank != null ? "rank " + String(rank) : "rank –");
     if (el("feed-name")) setText("feed-name", human.name);
     if (el("feed-standing")) setText("feed-standing", human.standing);
-    if (el("feed-power")) setText("feed-power", powerFor(human));
-    if (el("feed-rank")) setText("feed-rank", human.rank ? "#" + String(human.rank) : "#–");
+    if (el("feed-power")) setText("feed-power", power);
+    if (el("feed-rank")) setText("feed-rank", rank != null ? "rank " + String(rank) : "rank –");
     if (el("chat-presale-state")) el("chat-presale-state").textContent = human.presaleHeld ? "1 spot held" : "No spot held";
     if (el("chat-presale")) el("chat-presale").textContent = human.presaleHeld ? "Release spot" : "Hold my spot";
     setDoorsNav(human.status === "proven");
@@ -922,6 +948,9 @@
         if (wanted && wanted !== chatRoom) joinRoom(wanted);
         el("chat-name").textContent = data.you.name;
         el("chat-standing").textContent = String(data.you.standing);
+        if (typeof data.you.power === "number") el("chat-power").textContent = String(data.you.power);
+        var readyRank = data.you.standingRank != null ? data.you.standingRank : data.you.rank;
+        el("chat-rank").textContent = readyRank != null ? "rank " + String(readyRank) : "rank –";
         el("chat-input").disabled = false;
         el("chat-send").disabled = false;
         if (!data.you.fresh) el("chat-reauth").hidden = false;
@@ -953,12 +982,17 @@
           if (typeof slashYou.status === "string") me.status = slashYou.status;
           applyProfile(me);
         }
-        if (typeof slashYou.standing === "number") el("chat-standing").textContent = String(slashYou.standing);
+        if (typeof slashYou.standing === "number") {
+          el("chat-standing").textContent = String(slashYou.standing);
+          var slashStake = Number(me && me.vouchStake) || 25;
+          el("chat-power").textContent = String(Math.max(0, Math.floor(slashYou.standing / slashStake)));
+        }
         if (slashYou.reprove || slashYou.status === "disputed") {
           chatLeaving = true;
           location.href = "/dispute";
           return;
         }
+        refreshMe();
         setMsg("chat-msg", slashYou.frozen ? "A connected person was removed. Invites are paused." : "A connected person was removed.", false);
       } else if (data.type === "error") {
         if (data.code === "fresh_required") {
@@ -1071,44 +1105,43 @@
     });
   }
 
-  function syncInviteUses(source) {
-    var mainInput = el("chat-vouch-uses");
-    var panelInput = el("chat-vouch-panel-uses");
-    if (!mainInput || !panelInput) return;
-    if (source === "panel") mainInput.value = panelInput.value;
-    else panelInput.value = mainInput.value;
-  }
-
-  function readInviteUses(source) {
-    var node = source === "panel" ? el("chat-vouch-panel-uses") : el("chat-vouch-uses");
-    var raw = node ? String(node.value || "1").trim() : "1";
+  function readInviteUses() {
+    var node = el("chat-vouch-panel-uses");
+    var raw = node ? String(node.value || "").trim() : "";
+    if (!/^\d+$/.test(raw)) return null;
     var uses = Number(raw);
     if (!Number.isInteger(uses) || uses < 1 || uses > 1000000) return null;
-    syncInviteUses(source);
     return uses;
   }
 
-  function showInvitePanel() {
-    el("chat-vouch-row").hidden = false;
-    var uses = el("chat-vouch-panel-uses") || el("chat-vouch-uses");
-    if (uses && !uses.value) uses.value = "1";
-    try { if (uses) uses.focus(); } catch (e) {}
+  function toggleInvitePanel() {
+    var panel = el("chat-vouch-row");
+    if (!panel) return;
+    var open = panel.hidden;
+    panel.hidden = !open;
+    if (!open) return;
+    var input = el("chat-vouch-panel-uses");
+    if (input && !input.value) input.value = "1";
+    if (me) applyProfile(me);
+    try { if (input) { input.focus(); input.select(); } } catch (e) {}
   }
 
-  function makeInvite(source) {
-    var fromPanel = source === "panel" || (el("chat-vouch-row") && !el("chat-vouch-row").hidden && el("chat-vouch-panel-uses") === document.activeElement);
-    var useSource = fromPanel ? "panel" : "main";
-    var uses = readInviteUses(useSource);
+  function makeInvite() {
+    var uses = readInviteUses();
     if (uses === null) {
-      setMsg("chat-msg", "Enter how many uses, from 1 up.", true);
+      setMsg("chat-msg", "Enter a whole number of people from 1 to 1000000.", true);
       return;
     }
-    var btn = fromPanel ? (el("chat-vouch-make") || el("chat-vouch")) : el("chat-vouch");
+    if (me && me.status !== "proven" && me.status !== "probation") {
+      setMsg("chat-msg", msgFor("proven_only"), true);
+      return;
+    }
     var stake = Number(me && me.vouchStake) || 25;
     if (me && uses * stake > Number(me.standing || 0)) {
       setMsg("chat-msg", "Not enough standing for " + uses + " uses (" + String(uses * stake) + " needed).", true);
       return;
     }
+    var btn = el("chat-vouch-make");
     if (btn) btn.disabled = true;
     api("/api/vouch", { uses: uses }).then(function (data) {
       if (btn) btn.disabled = false;
@@ -1122,7 +1155,8 @@
           " standing · power left " + String(data.power);
       }
       try { el("chat-vouch-link").focus(); el("chat-vouch-link").select(); } catch (e) {}
-      setMsg("chat-msg", "Invite ready for " + String(used) + " uses.");
+      setMsg("chat-msg", "Invite ready for " + String(used) + (used === 1 ? " use." : " uses."));
+      if (me && typeof data.power === "number") me.power = data.power;
       refreshMe();
     }).catch(function (err) {
       if (btn) btn.disabled = false;
@@ -1245,25 +1279,8 @@
   }
 
   function feedMimeForFile(file) {
-    var mime = String(file.type || "").toLowerCase();
+    var mime = String(file.type || "").trim();
     if (mime) return mime;
-    var name = String(file.name || "").toLowerCase();
-    var dot = name.lastIndexOf(".");
-    var ext = dot >= 0 ? name.slice(dot + 1) : "";
-    if (ext === "txt") return "text/plain";
-    if (ext === "png") return "image/png";
-    if (ext === "jpg" || ext === "jpeg") return "image/jpeg";
-    if (ext === "webp") return "image/webp";
-    if (ext === "gif") return "image/gif";
-    if (ext === "mp3") return "audio/mpeg";
-    if (ext === "ogg") return "audio/ogg";
-    if (ext === "json") return "application/json";
-    if (ext === "pdf") return "application/pdf";
-    if (ext === "mp4") return "video/mp4";
-    if (ext === "webm") return "video/webm";
-    if (ext === "svg") return "image/svg+xml";
-    if (ext === "wav") return "audio/wav";
-    if (ext === "txt" || ext === "md" || ext === "csv") return "text/plain";
     return "application/octet-stream";
   }
 
@@ -1475,18 +1492,19 @@
         video.src = partDataUrl(mime, content);
         wrap.appendChild(video);
       } else if (mime === "application/pdf") {
+        var pdfName = typeof part.name === "string" && part.name.trim() ? part.name.trim() : "";
         var pdf = document.createElement("iframe");
         pdf.className = "feed-part-pdf";
         pdf.setAttribute("data-testid", "feed-part-pdf");
-        pdf.title = "Shared PDF";
+        pdf.title = pdfName ? "Shared PDF " + pdfName : "Shared PDF";
         pdf.src = partDataUrl(mime, content);
         wrap.appendChild(pdf);
         var pdfLink = document.createElement("a");
         pdfLink.className = "feed-part-file";
         pdfLink.setAttribute("data-testid", "feed-part-download");
         pdfLink.href = partDownloadUrl(mime, content);
-        pdfLink.download = downloadNameForMime(mime);
-        pdfLink.textContent = "Download PDF";
+        pdfLink.download = pdfName || downloadNameForMime(mime);
+        pdfLink.textContent = pdfName ? pdfName + " · PDF · Download" : "Download PDF";
         wrap.appendChild(pdfLink);
       } else if (mime.indexOf("text/") === 0 || isTextualMime(mime)) {
         var otherText = document.createElement("pre");
@@ -1495,14 +1513,25 @@
         otherText.textContent = content;
         wrap.appendChild(otherText);
       } else {
+        var partName = typeof part.name === "string" && part.name.trim()
+          ? part.name.trim()
+          : (typeof part.filename === "string" && part.filename.trim() ? part.filename.trim() : "");
+        var partMime = mime || "application/octet-stream";
         var linkPart = document.createElement("a");
         linkPart.className = "feed-part-file";
         linkPart.setAttribute("data-testid", "feed-part-file");
-        linkPart.href = partDownloadUrl(mime, content);
-        linkPart.download = downloadNameForMime(mime);
+        linkPart.href = partDownloadUrl(partMime, content);
+        linkPart.download = partName || downloadNameForMime(partMime);
+        if (partName) {
+          var nameSpan = document.createElement("span");
+          nameSpan.setAttribute("data-testid", "feed-part-filename");
+          nameSpan.textContent = partName;
+          linkPart.appendChild(nameSpan);
+          linkPart.appendChild(document.createTextNode(" · "));
+        }
         var mimeSpan = document.createElement("span");
         mimeSpan.setAttribute("data-testid", "feed-part-mime");
-        mimeSpan.textContent = mime || "application/octet-stream";
+        mimeSpan.textContent = partMime;
         linkPart.appendChild(mimeSpan);
         linkPart.appendChild(document.createTextNode(" · Download"));
         wrap.appendChild(linkPart);
@@ -1533,7 +1562,11 @@
     if (typeof reply.standing === "number") {
       var replyMeta = document.createElement("span");
       replyMeta.className = "feed-post-standing";
-      replyMeta.textContent = "standing " + String(reply.standing) + (reply.rank ? " · #" + String(reply.rank) : "");
+      replyMeta.setAttribute("data-testid", "feed-reply-standing");
+      var replyRank = reply.standingRank != null ? reply.standingRank : reply.rank;
+      replyMeta.textContent = "standing " + String(reply.standing) +
+        (replyRank ? " · rank " + String(replyRank) : "") +
+        " · power " + String(typeof reply.power === "number" ? reply.power : Math.max(0, Math.floor(reply.standing / 25)));
       top.appendChild(replyMeta);
     }
     li.appendChild(top);
@@ -1550,13 +1583,20 @@
     var rank = document.createElement("span");
     rank.className = "pill rank-pill";
     rank.setAttribute("data-testid", "feed-post-rank");
-    rank.textContent = post.rank ? "#" + String(post.rank) : "#–";
+    var shownRank = post.standingRank != null ? post.standingRank : post.rank;
+    rank.textContent = shownRank ? "rank " + String(shownRank) : "rank –";
     meta.appendChild(rank);
     var standingEl = document.createElement("span");
     standingEl.className = "feed-post-standing";
     standingEl.setAttribute("data-testid", "feed-post-standing");
     standingEl.textContent = "standing " + String(typeof standing === "number" ? standing : 0);
     meta.appendChild(standingEl);
+    var powerEl = document.createElement("span");
+    powerEl.className = "feed-post-standing";
+    powerEl.setAttribute("data-testid", "feed-post-power");
+    var postPower = typeof post.power === "number" ? post.power : Math.max(0, Math.floor(Number(typeof standing === "number" ? standing : 0) / 25));
+    powerEl.textContent = "power " + String(postPower);
+    meta.appendChild(powerEl);
     var vouchEl = document.createElement("span");
     vouchEl.className = "feed-post-tiebreak";
     vouchEl.setAttribute("data-testid", "feed-post-tiebreak");
@@ -1620,14 +1660,15 @@
       li.appendChild(quoteNote);
     }
     appendFeedContent(li, post.parts, post.text, false);
-    if (post.source) {
+    var referenced = post.source || post.repost || post.quote;
+    if (referenced) {
       var sourceBox = document.createElement("blockquote");
       sourceBox.className = "feed-source";
-      sourceBox.setAttribute("data-testid", "feed-source");
+      sourceBox.setAttribute("data-testid", post.quoteOf ? "feed-quote-of" : "feed-repost-of");
       var sourceName = document.createElement("span");
-      sourceName.textContent = String(post.source.name || "");
+      sourceName.textContent = String(referenced.name || "");
       sourceBox.appendChild(sourceName);
-      appendFeedContent(sourceBox, post.source.parts, post.source.text, false);
+      appendFeedContent(sourceBox, referenced.parts, referenced.text, false);
       li.appendChild(sourceBox);
     }
 
@@ -1638,7 +1679,8 @@
     replyBtn.className = "secondary";
     replyBtn.setAttribute("data-testid", "feed-reply-btn");
     replyBtn.setAttribute("aria-expanded", "false");
-    replyBtn.textContent = "Reply";
+    var replyCount = (post.replies || []).length;
+    replyBtn.textContent = "Reply" + (replyCount ? " " + String(replyCount) : "");
     actions.appendChild(replyBtn);
     var likeBtn = document.createElement("button");
     likeBtn.type = "button";
@@ -1652,13 +1694,15 @@
     repostBtn.type = "button";
     repostBtn.className = "secondary";
     repostBtn.setAttribute("data-testid", "feed-repost-btn");
-    repostBtn.textContent = "Repost" + (post.reposts ? " " + String(post.reposts) : "");
+    var repostCount = typeof post.reposts === "number" ? post.reposts : (typeof post.repostCount === "number" ? post.repostCount : 0);
+    repostBtn.textContent = "Repost";
     actions.appendChild(repostBtn);
     var quoteBtn = document.createElement("button");
     quoteBtn.type = "button";
     quoteBtn.className = "secondary";
     quoteBtn.setAttribute("data-testid", "feed-quote-btn");
-    quoteBtn.textContent = "Quote" + (post.quotes ? " " + String(post.quotes) : "");
+    var quoteCount = typeof post.quotes === "number" ? post.quotes : 0;
+    quoteBtn.textContent = "Quote post";
     actions.appendChild(quoteBtn);
     var link = document.createElement("a");
     link.className = "feed-post-link";
@@ -1804,7 +1848,10 @@
         var parts = [];
         if (quoteText.trim()) parts.push({ mime: "text/plain", content: quoteText.trim() });
         for (var qi = 0; qi < quoteAttachments.length; qi++) {
-          parts.push({ mime: quoteAttachments[qi].mime, content: quoteAttachments[qi].content });
+          var qa = quoteAttachments[qi];
+          var qPart = { mime: qa.mime, content: qa.content };
+          if (qa.name) qPart.name = qa.name;
+          parts.push(qPart);
         }
         payload = { parts: parts, quoteOf: post.id };
       }
@@ -1908,7 +1955,7 @@
         el("feed-name").textContent = "Guest";
         el("feed-standing").textContent = "0";
         el("feed-power").textContent = "0";
-        el("feed-rank").textContent = "#–";
+        el("feed-rank").textContent = "rank –";
       }
       var canPost = !!(human && (human.status === "probation" || human.status === "proven"));
       el("feed-input").disabled = !canPost;
@@ -1959,7 +2006,7 @@
     box.appendChild(heading);
     var head = document.createElement("div");
     head.className = "tournament-row tournament-head";
-    head.textContent = "Rank · Human · Standing · Vouches from proven · Proven · ID";
+    head.textContent = "Rank · Human · Standing · Power · Vouches received · Admitted/proven · ID";
     box.appendChild(head);
     for (var i = 0; i < list.length; i++) {
       var p = list[i] || {};
@@ -1968,9 +2015,11 @@
       row.setAttribute("data-testid", "tournament-row");
       var tie = p.tieBreaks || {};
       var proven = tie.provenAt || p.provenAt ? advDate(tie.provenAt || p.provenAt) : "—";
+      var rowPower = typeof p.power === "number" ? p.power : Math.max(0, Math.floor(Number(p.standing || 0) / 25));
       row.textContent = "#" + String(p.rank) + " · " + String(p.name || p.id) + " · standing " + String(p.standing) +
+        " · power " + String(rowPower) +
         " · vouches " + String(tie.vouchesReceived == null ? (p.vouchesReceived || 0) : tie.vouchesReceived) +
-        " · proven " + proven + " · id " + String(tie.id || p.id);
+        " · admitted/proven " + proven + " · id " + String(tie.id || p.id);
       box.appendChild(row);
     }
     panel.appendChild(box);
@@ -1982,29 +2031,28 @@
 
     var fork = data.fork;
     if (fork) advRow(panel, "Fork", String(fork.status || "") + " " + String(fork.commitment || ""), true);
-    else advRow(panel, "Fork", "Minting");
+    else advRow(panel, "Fork", "Not available");
 
     var stake = Number(data.vouchStake) || 25;
     var standing = Number(data.standing == null ? (data.balance || 0) : data.standing);
     advRow(panel, "Standing", String(standing));
     var power = data.power == null ? Math.max(0, Math.floor(standing / stake)) : Number(data.power);
-    var powerText = String(power) + (power === 1 ? " vouch" : " vouches");
-    if (data.powerBtc != null && isFinite(Number(data.powerBtc))) {
-      powerText += " · " + Number(data.powerBtc).toFixed(8) + " BTC";
-    }
-    advRow(panel, "Power", powerText);
+    advRow(panel, "Power", String(power) + (power === 1 ? " vouch" : " vouches"));
     var powerNote = document.createElement("p");
     powerNote.className = "advanced-note";
-    powerNote.textContent = "";
-    powerNote.hidden = true;
+    powerNote.textContent = "Power is how many vouches you can afford: floor(standing / " + String(stake) + ").";
     panel.appendChild(powerNote);
+    var standingRank = data.standingRank != null ? data.standingRank : data.rank;
+    if (standingRank) {
+      advRow(panel, "Rank", "rank " + String(standingRank) + (data.players ? " of " + String(data.players) : ""));
+    }
     if (data.rank) {
       var tie = data.tieBreaks || {};
       advRow(panel, "Tournament rank", "#" + String(data.rank) + " of " + String(data.players || data.rank));
       advRow(panel, "Tie-breaks",
         "standing " + String(standing) +
-        " · vouches from proven " + String(tie.vouchesReceived == null ? (data.vouchesReceived || 0) : tie.vouchesReceived) +
-        " · proven " + (tie.provenAt || data.provenAt ? advDate(tie.provenAt || data.provenAt) : "—") +
+        " · vouches received " + String(tie.vouchesReceived == null ? (data.vouchesReceived || 0) : tie.vouchesReceived) +
+        " · admitted/proven " + (tie.provenAt || data.provenAt ? advDate(tie.provenAt || data.provenAt) : "—") +
         " · id " + String(tie.id || (me && me.id) || ""));
     }
 
@@ -2174,7 +2222,10 @@
         var parts = [];
         if (text.trim()) parts.push({ mime: "text/plain", content: text.trim() });
         for (var i = 0; i < feedAttachments.length; i++) {
-          parts.push({ mime: feedAttachments[i].mime, content: feedAttachments[i].content });
+          var fa = feedAttachments[i];
+          var fPart = { mime: fa.mime, content: fa.content };
+          if (fa.name) fPart.name = fa.name;
+          parts.push(fPart);
         }
         payload = { parts: parts };
       }
@@ -2207,12 +2258,28 @@
     });
     el("chat-reauth").addEventListener("click", doReauthInChat);
     el("chat-presale").addEventListener("click", reserveOrCancelSpot);
-    var mainUsesInput = el("chat-vouch-uses");
-    var panelUsesInput = el("chat-vouch-panel-uses");
-    if (mainUsesInput) mainUsesInput.addEventListener("input", function () { syncInviteUses("main"); });
-    if (panelUsesInput) panelUsesInput.addEventListener("input", function () { syncInviteUses("panel"); });
-    el("chat-vouch").addEventListener("click", function () { makeInvite("main"); });
-    if (el("chat-vouch-make")) el("chat-vouch-make").addEventListener("click", function () { makeInvite("panel"); });
+    el("chat-vouch").addEventListener("click", toggleInvitePanel);
+    if (el("chat-vouch-make")) el("chat-vouch-make").addEventListener("click", makeInvite);
+    if (el("chat-vouch-panel-uses")) el("chat-vouch-panel-uses").addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") { ev.preventDefault(); makeInvite(); }
+    });
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState !== "visible") return;
+      var path = location.pathname;
+      if (path === "/chat" || path.indexOf("/chat/") === 0) {
+        refreshMe();
+        if (chatWs && chatWs.readyState === 1) {
+          chatWs.send(JSON.stringify({ type: "join", room: chatRoom || roomFromPath() }));
+        } else if (!me) {
+          showPublicChat(roomFromPath());
+        }
+        var advPanel = el("chat-advanced-panel");
+        if (advPanel && !advPanel.hidden) loadAdvanced(true);
+      } else if (path === "/feed" || path.indexOf("/feed/") === 0) {
+        loadFeed(true);
+        loadMe().then(function (fresh) { if (fresh) applyProfile(fresh); }).catch(function () {});
+      }
+    });
     el("chat-name-edit").addEventListener("click", function () {
       el("chat-name-row").hidden = !el("chat-name-row").hidden;
       if (!el("chat-name-row").hidden) {

@@ -12,12 +12,14 @@ describe("forks, outbox and public fork list", () => {
     const v = await makeVouch(store, f, t);
     const child = joiner(store, f, "", v.codeHash, t, { ipPrefix: "10.150.0.0/24" }).humanId;
 
-    // Make the fork insert fail: promotion must roll back completely (same transaction).
+    // A probation human does not claim a fork yet.
+    expect(store.forkFor(child)).toBeNull();
+
+    // Make the fork insert fail during promotion: promotion must roll back completely (same transaction).
     raw.exec("CREATE TRIGGER fail_fork BEFORE INSERT ON forks BEGIN SELECT RAISE(ABORT, 'fork_fail'); END");
     expect(() => store.processDue(t + 100_001)).toThrow();
     expect(store.human(child)!.status).toBe("probation");
-    const forkCount = raw.prepare("SELECT COUNT(*) AS n FROM forks WHERE human_id = ?").get(child) as { n: number };
-    expect(forkCount.n).toBe(0);
+    expect(store.db.all("SELECT id FROM forks WHERE human_id = ?", child)).toHaveLength(0);
     expect(store.balance(child)).toBe(0);
     raw.exec("DROP TRIGGER fail_fork");
 
@@ -97,7 +99,7 @@ describe("forks, outbox and public fork list", () => {
     expect(serialized).not.toContain("commitment");
     expect(serialized).not.toContain("fork");
     const keys = Object.keys(history[0]!).sort();
-    expect(keys).toEqual(["at", "author", "id", "name", "room", "text"]);
+    expect(keys).toEqual(["at", "author", "id", "name", "power", "rank", "room", "standing", "text"]);
   });
 });
 

@@ -202,7 +202,7 @@
             <span id="chat-name" class="name" data-testid="chat-name">...</span>
             <span class="who-sub">
               <span id="chat-room" class="pill room-pill" data-testid="chat-room">lounge</span>
-              <span id="chat-rank" class="pill rank-pill" data-testid="chat-rank">#–</span>
+              <span id="chat-rank" class="pill rank-pill" data-testid="chat-rank">rank –</span>
             </span>
           </div>
         </div>
@@ -227,15 +227,11 @@
         <button id="chat-feed-btn" class="secondary nav-feed" type="button" data-testid="nav-feed">Feed</button>
         <button id="chat-presale" class="secondary" type="button" data-testid="chat-presale-btn">Hold my spot</button>
         <span id="chat-presale-state" class="pill" data-testid="chat-presale-state">No spot held</span>
-        <span class="invite-control">
-          <label class="sr-only" for="chat-vouch-uses">Invite uses</label>
-          <input id="chat-vouch-uses" class="uses-input" data-testid="chat-vouch-uses" type="number" min="1" step="1" value="1" inputmode="numeric" aria-label="Invite uses" title="How many times this invite can be used">
-          <button id="chat-vouch" class="secondary" type="button" data-testid="chat-vouch-btn">Invite a friend</button>
-        </span>
+        <button id="chat-vouch" class="secondary" type="button" data-testid="chat-vouch-btn">Invite a friend</button>
         <button id="chat-name-edit" class="secondary" type="button" data-testid="chat-name-edit-btn">Edit name</button>
         <button id="chat-logout" class="secondary" type="button" data-testid="chat-logout-btn">Sign out</button>
       </div>
-      <p class="power-line" data-testid="chat-power-line">You can afford <strong id="chat-power-inline" data-testid="chat-power-inline">0</strong> power.</p>
+      <p class="power-line" data-testid="chat-power-line">Power <strong id="chat-power-inline" data-testid="chat-power-inline">0</strong> · <span id="chat-power-people" data-testid="chat-power-people">You can invite 0 people.</span></p>
       <div id="chat-rooms" class="chat-rooms" aria-label="Rooms">
         <button id="chat-room-lounge" class="secondary" type="button" data-testid="chat-room-lounge">Lounge</button>
         <label class="sr-only" for="chat-room-name">Room name</label>
@@ -243,12 +239,12 @@
         <button id="chat-room-join" class="secondary" type="button" data-testid="chat-room-join">Open room</button>
       </div>
 
-      <div id="chat-vouch-row" class="inline-panel" hidden>
+      <div id="chat-vouch-row" class="inline-panel" data-testid="chat-vouch-panel" hidden>
         <p class="honest-note">Inviting someone puts your standing behind them. If they turn out to be fake, you lose standing.</p>
-        <p class="power-line" data-testid="chat-invite-power-line">You can afford <strong id="chat-invite-power" data-testid="chat-invite-power">0</strong> power.</p>
-        <label for="chat-vouch-panel-uses">Uses</label>
+        <p class="power-line" data-testid="chat-invite-power-line">You can invite <strong id="chat-invite-power" data-testid="chat-invite-power">0</strong> <span id="chat-invite-people">people</span>.</p>
+        <label for="chat-vouch-panel-uses">How many people can use this invite</label>
         <div class="row tight">
-          <input id="chat-vouch-panel-uses" class="uses-input" data-testid="chat-vouch-panel-uses" type="number" min="1" max="1000000" step="1" value="1" inputmode="numeric">
+          <input id="chat-vouch-panel-uses" class="uses-input" data-testid="chat-vouch-panel-uses" type="number" min="1" max="1000000" step="1" value="1" inputmode="numeric" aria-label="How many people can use this invite">
           <button id="chat-vouch-make" class="secondary" type="button" data-testid="chat-vouch-make-btn">Create invite</button>
         </div>
         <p id="chat-vouch-summary" class="honest-note" data-testid="chat-vouch-summary"></p>
@@ -292,7 +288,7 @@
             <span id="feed-name" class="name" data-testid="feed-name">...</span>
             <span class="who-sub">
               <span class="pill room-pill" data-testid="feed-label">feed</span>
-              <span id="feed-rank" class="pill rank-pill" data-testid="feed-rank">#–</span>
+              <span id="feed-rank" class="pill rank-pill" data-testid="feed-rank">rank –</span>
             </span>
           </div>
         </div>

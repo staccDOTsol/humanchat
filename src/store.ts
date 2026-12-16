@@ -95,6 +95,7 @@ export interface PostPart {
   mime: string;
   mimeType: string;
   content: string;
+  name?: string;
 }
 
 export interface FeedEmbed {
@@ -121,7 +122,9 @@ export interface FeedReply {
   likes: number;
   liked: boolean;
   standing: number;
+  power: number;
   rank: number | null;
+  standingRank: number;
   tieBreaks: TournamentTieBreaks;
 }
 
@@ -149,6 +152,7 @@ export interface FeedPost {
   authorStanding: number;
   power: number;
   rank: number | null;
+  standingRank: number;
   tieBreaks: TournamentTieBreaks;
 }
 
@@ -180,10 +184,13 @@ function utf8Bytes(text: string): number {
 interface StoredPostPart {
   mime: string;
   content: string;
+  name?: string;
 }
 
 function publicPart(part: StoredPostPart): PostPart {
-  return { mime: part.mime, mimeType: part.mime, content: part.content };
+  const out: PostPart = { mime: part.mime, mimeType: part.mime, content: part.content };
+  if (part.name) out.name = part.name;
+  return out;
 }
 
 export function baseMime(mime: string): string {
@@ -209,11 +216,13 @@ function normalizePostParts(
       if (mime.length < 1 || mime.length > 255) return { ok: false, reason: "bad_mime" };
       const content = raw.content ?? raw.data;
       if (typeof content !== "string" || content.length < 1) return { ok: false, reason: "length" };
+      const rawName = raw.name ?? raw.filename ?? raw.fileName;
+      const name = typeof rawName === "string" ? rawName.trim().slice(0, 255) : "";
       const bytes = utf8Bytes(content);
       if (bytes > MAX_PART_BYTES) return { ok: false, reason: "part_size" };
       total += bytes;
       if (total > MAX_POST_BYTES) return { ok: false, reason: "post_size" };
-      parts.push({ mime, content });
+      parts.push(name ? { mime, content, name } : { mime, content });
     }
     if (parts.every((p) => baseMime(p.mime) === "text/plain" && p.content.trim().length === 0)) {
       return { ok: false, reason: "length" };
@@ -280,6 +289,7 @@ export class Store {
     db.execScript(SCHEMA);
     this.ensureVouchUseColumns();
     this.ensurePostEngageColumns();
+    this.ensurePostPartNameColumn();
     this.backfillVouchRedemptions();
     this.ensureRadioFirstPost();
     this.backfillForks();
@@ -287,12 +297,8 @@ export class Store {
 
   private ensureVouchUseColumns(): void {
     const cols = this.db.all<{ name: string }>("PRAGMA table_info(vouch_codes)").map((c) => c.name);
-    let addedUsesCount = false;
     if (!cols.includes("max_uses")) this.db.run("ALTER TABLE vouch_codes ADD COLUMN max_uses INTEGER NOT NULL DEFAULT 1");
-    if (!cols.includes("uses_count")) {
-      this.db.run("ALTER TABLE vouch_codes ADD COLUMN uses_count INTEGER NOT NULL DEFAULT 0");
-      addedUsesCount = true;
-    }
+    if (!cols.includes("uses_count")) this.db.run("ALTER TABLE vouch_codes ADD COLUMN uses_count INTEGER NOT NULL DEFAULT 0");
     // Old single-use codes recorded only used_at. A used_at stamp means the code is spent,
     // including rows whose uses_count column was added earlier without this backfill.
     this.db.run("UPDATE vouch_codes SET uses_count = CASE WHEN max_uses > uses_count THEN max_uses ELSE uses_count END WHERE used_at IS NOT NULL AND uses_count < max_uses");
@@ -302,6 +308,11 @@ export class Store {
     const cols = this.db.all<{ name: string }>("PRAGMA table_info(posts)").map((c) => c.name);
     if (!cols.includes("repost_of")) this.db.run("ALTER TABLE posts ADD COLUMN repost_of INTEGER");
     if (!cols.includes("quote_of")) this.db.run("ALTER TABLE posts ADD COLUMN quote_of INTEGER");
+  }
+
+  private ensurePostPartNameColumn(): void {
+    const cols = this.db.all<{ name: string }>("PRAGMA table_info(post_parts)").map((c) => c.name);
+    if (!cols.includes("name")) this.db.run("ALTER TABLE post_parts ADD COLUMN name TEXT");
   }
 
   private backfillVouchRedemptions(): void {
@@ -336,44 +347,44 @@ export class Store {
   }
 
   /**
-   * Mint a fork row for every proven human who lacks one, including the
-   * founder and humans proven before the promotion path inserted forks.
+   * Mint a fork row for every proven human who lacks one, including
+   * legacy rows inserted before fork minting existed.
    */
   backfillForks(now: number = Date.now()): void {
     const rows = this.db.all<{ id: string; proven_at: number | null; admitted_at: number | null; created_at: number }>(
       `SELECT h.id, h.proven_at, h.admitted_at, h.created_at
        FROM humans h
-       WHERE h.status IN ('probation', 'proven', 'disputed') AND h.id != 'radio'
+       WHERE h.status = 'proven' AND h.id != 'radio'
          AND NOT EXISTS (SELECT 1 FROM forks f WHERE f.human_id = h.id)`,
     );
     for (const row of rows) {
-      const created = row.proven_at ?? now;
+      const created = row.proven_at ?? row.admitted_at ?? row.created_at ?? now;
       this.mintFork(row.id, Number(created));
     }
   }
 
-  /** Tournament table of proven humans ranked by standing with chess tie-breaks. */
+  /** Admitted humans (probation, proven, disputed) ranked by standing with chess tie-breaks. */
   tournament(): RankedTournamentPlayer[] {
     const stake = this.cfg.vouchStake > 0 ? this.cfg.vouchStake : 25;
     const humans = this.db.all<{
       id: string; name: string; voucher_id: string | null; proven_at: number | null;
       admitted_at: number | null; created_at: number;
     }>(
-      "SELECT id, name, voucher_id, proven_at, admitted_at, created_at FROM humans WHERE status = 'proven' AND id != 'radio'",
+      "SELECT id, name, voucher_id, proven_at, admitted_at, created_at FROM humans WHERE status IN ('probation', 'proven', 'disputed') AND id != 'radio'",
     );
-    const provenIds = new Set<string>(humans.map((h) => h.id));
+    const admittedIds = new Set<string>(humans.map((h) => h.id));
     const balanceRows = this.db.all<{ human_id: string; b: number }>(
       "SELECT human_id, COALESCE(SUM(delta), 0) AS b FROM ledger GROUP BY human_id",
     );
     const balances = new Map<string, number>();
     for (const r of balanceRows) balances.set(r.human_id, Number(r.b ?? 0));
     const players: TournamentPlayer[] = humans.map((h) => {
-      const voucherProven = h.voucher_id !== null && provenIds.has(h.voucher_id);
+      const voucherAdmitted = h.voucher_id !== null && admittedIds.has(h.voucher_id);
       return {
         id: h.id,
         name: h.name,
         standing: balances.get(h.id) ?? 0,
-        vouchesReceived: voucherProven ? 1 : 0,
+        vouchesReceived: voucherAdmitted ? 1 : 0,
         provenAt: h.proven_at ?? h.admitted_at ?? h.created_at ?? null,
       };
     });
@@ -410,6 +421,45 @@ export class Store {
       provenAt: tieBreaks.provenAt,
       tieBreaks,
     };
+  }
+
+  private standingRankMap(): Map<string, number> {
+    const rows = this.db.all<{ id: string; standing: number }>(
+      `SELECT h.id AS id, COALESCE(SUM(l.delta), 0) AS standing
+       FROM humans h LEFT JOIN ledger l ON l.human_id = h.id
+       WHERE h.status IN ('probation', 'proven') AND h.id != 'radio'
+       GROUP BY h.id ORDER BY standing DESC, h.id ASC`,
+    );
+    const map = new Map<string, number>();
+    let lastStanding: number | null = null;
+    let lastRank = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const standing = Number(rows[i].standing);
+      if (lastStanding === null || standing !== lastStanding) {
+        lastRank = i + 1;
+        lastStanding = standing;
+      }
+      map.set(rows[i].id, lastRank);
+    }
+    return map;
+  }
+
+  /** Competition standing rank among current (probation or proven) humans, excluding radio. Ties share a rank. */
+  standingRank(humanId: string): number {
+    const map = this.standingRankMap();
+    const rank = map.get(humanId);
+    if (rank !== undefined) return rank;
+    const myStanding = this.balance(humanId);
+    const higher = Number(this.db.all<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM (
+         SELECT h.id AS id, COALESCE(SUM(l.delta), 0) AS standing
+         FROM humans h LEFT JOIN ledger l ON l.human_id = h.id
+         WHERE h.status IN ('probation', 'proven') AND h.id != 'radio'
+         GROUP BY h.id
+       ) WHERE standing > ?`,
+      myStanding,
+    )[0]?.c ?? 0);
+    return higher + 1;
   }
 
   private ensureRadioFirstPost(): void {
@@ -556,7 +606,7 @@ export class Store {
     const h = this.human(voucherId);
     if (!h || (h.status !== "proven" && h.status !== "probation")) return { ok: false, error: "proven_only" };
     if (h.frozen) return { ok: false, error: "frozen" };
-    if (!Number.isInteger(uses) || uses < 1) return { ok: false, error: "uses" };
+    if (!Number.isInteger(uses) || uses < 1 || uses > 1_000_000) return { ok: false, error: "uses" };
     const stake = this.cfg.vouchStake > 0 ? this.cfg.vouchStake : 25;
     const lockAmount = stake * uses;
     if (this.balance(voucherId) < lockAmount) return { ok: false, error: "standing" };
@@ -1287,12 +1337,33 @@ export class Store {
     this.db.run("INSERT OR IGNORE INTO room_readers(room, human_id) VALUES (?, ?)", room, humanId);
   }
 
-  history(room: string, readerId?: string): { id: number; room: string; author: string; name: string; text: string; at: number }[] {
+  history(room: string, readerId?: string): {
+    id: number; room: string; author: string; name: string; text: string; at: number;
+    standing: number; power: number; rank: number | null;
+  }[] {
     const rows = this.db.all<{ id: number; room: string; human_id: string; name: string; text: string; created_at: number }>(
       "SELECT id, room, human_id, name, text, created_at FROM messages WHERE room = ? ORDER BY id DESC LIMIT 200", room,
     );
     if (readerId) this.recordRoomReader(readerId, room);
-    const mapped = rows.reverse().map((r) => ({ id: r.id, room: r.room, author: r.human_id, name: r.name, text: r.text, at: r.created_at }));
+    const rankById = this.standingRankMap();
+    const stake = this.cfg.vouchStake > 0 ? this.cfg.vouchStake : 25;
+    const balanceRows = this.db.all<{ human_id: string; b: number }>(
+      "SELECT human_id, COALESCE(SUM(delta), 0) AS b FROM ledger GROUP BY human_id",
+    );
+    const balances = new Map<string, number>();
+    for (const r of balanceRows) balances.set(r.human_id, Number(r.b ?? 0));
+    const decorate = (m: { id: number; room: string; author: string; name: string; text: string; at: number }) => {
+      const standing = balances.get(m.author) ?? 0;
+      return {
+        ...m,
+        standing,
+        power: Math.max(0, Math.floor(standing / stake)),
+        rank: rankById.get(m.author) ?? null,
+      };
+    };
+    const mapped = rows.reverse().map((r) => decorate({
+      id: r.id, room: r.room, author: r.human_id, name: r.name, text: r.text, at: r.created_at,
+    }));
     if (room !== "lounge") return mapped;
     const stream = "https://fullstacc.fun/stream";
     const radio = mapped.find((m) => m.author === "radio" && m.text === stream);
@@ -1303,10 +1374,12 @@ export class Store {
       "lounge", "radio", stream,
     )[0];
     if (!stored) return mapped;
-    return [{ id: stored.id, room: "lounge", author: "radio", name: "FullStacc Radio", text: stream, at: stored.created_at }, ...rest];
+    return [decorate({ id: stored.id, room: "lounge", author: "radio", name: "FullStacc Radio", text: stream, at: stored.created_at }), ...rest];
   }
 
-  addMessage(humanId: string, room: string, text: string, now: number): { ok: true; message: { id: number; room: string; author: string; name: string; text: string; at: number } } | { ok: false; reason: string } {
+  addMessage(humanId: string, room: string, text: string, now: number): {
+    ok: true; message: { id: number; room: string; author: string; name: string; text: string; at: number; standing: number; power: number; rank: number | null };
+  } | { ok: false; reason: string } {
     const h = this.human(humanId);
     if (!h || (h.status !== "probation" && h.status !== "proven")) return { ok: false, reason: "auth" };
     const c = Number(this.db.all<{ c: number }>(
@@ -1327,7 +1400,17 @@ export class Store {
       );
       this.earnForDay(day, now);
     });
-    return { ok: true, message: { id, room, author: humanId, name: h.name, text, at: now } };
+    const standing = this.balance(humanId);
+    const stake = this.cfg.vouchStake > 0 ? this.cfg.vouchStake : 25;
+    return {
+      ok: true,
+      message: {
+        id, room, author: humanId, name: h.name, text, at: now,
+        standing,
+        power: Math.max(0, Math.floor(standing / stake)),
+        rank: this.standingRank(humanId),
+      },
+    };
   }
 
   messageAuthor(messageId: number): string | null {
@@ -1364,7 +1447,8 @@ export class Store {
     rawParentId: unknown,
     now: number,
     rawParts?: unknown,
-    opts?: { repostOf?: unknown; quoteOf?: unknown },
+    rawOpts?: unknown,
+    rawQuotePositional?: unknown,
   ):
     | {
       ok: true;
@@ -1378,8 +1462,20 @@ export class Store {
     const h = this.human(humanId);
     if (!h || (h.status !== "probation" && h.status !== "proven")) return { ok: false, reason: "auth" };
 
-    const rawRepostOf = opts?.repostOf;
-    const rawQuoteOf = opts?.quoteOf;
+    let opts: { repostOf?: unknown; quoteOf?: unknown } | undefined;
+    if (rawParts && !Array.isArray(rawParts) && typeof rawParts === "object" && rawOpts === undefined && rawQuotePositional === undefined &&
+        ("repostOf" in (rawParts as Record<string, unknown>) || "quoteOf" in (rawParts as Record<string, unknown>) ||
+         "repost_of" in (rawParts as Record<string, unknown>) || "quote_of" in (rawParts as Record<string, unknown>))) {
+      opts = rawParts as { repostOf?: unknown; quoteOf?: unknown };
+      rawParts = undefined;
+    } else if (rawOpts && typeof rawOpts === "object" && !Array.isArray(rawOpts)) {
+      opts = rawOpts as { repostOf?: unknown; quoteOf?: unknown };
+    } else if (rawOpts !== undefined || rawQuotePositional !== undefined) {
+      opts = { repostOf: rawOpts, quoteOf: rawQuotePositional };
+    }
+    const optsRecord = opts as Record<string, unknown> | undefined;
+    const rawRepostOf = optsRecord?.repostOf ?? optsRecord?.repost_of;
+    const rawQuoteOf = optsRecord?.quoteOf ?? optsRecord?.quote_of;
     const hasRepost = rawRepostOf !== undefined && rawRepostOf !== null;
     const hasQuote = rawQuoteOf !== undefined && rawQuoteOf !== null;
     let parentId: number | null = null;
@@ -1489,8 +1585,8 @@ export class Store {
       id = Number(this.db.all<{ id: number }>("SELECT last_insert_rowid() AS id")[0]!.id);
       for (let i = 0; i < parts.length; i++) {
         this.db.run(
-          "INSERT INTO post_parts(post_id, idx, mime, content) VALUES (?, ?, ?, ?)",
-          id, i, parts[i].mime, parts[i].content,
+          "INSERT INTO post_parts(post_id, idx, mime, content, name) VALUES (?, ?, ?, ?, ?)",
+          id, i, parts[i].mime, parts[i].content, parts[i].name ?? null,
         );
       }
     });
@@ -1515,13 +1611,14 @@ export class Store {
     const byPost = new Map<number, PostPart[]>();
     if (!posts.length) return byPost;
     const placeholders = posts.map(() => "?").join(",");
-    const rows = this.db.all<{ post_id: number; mime: string; content: string }>(
-      `SELECT post_id, mime, content FROM post_parts
+    const rows = this.db.all<{ post_id: number; mime: string; content: string; name: string | null }>(
+      `SELECT post_id, mime, content, name FROM post_parts
        WHERE post_id IN (${placeholders}) ORDER BY post_id ASC, idx ASC`,
       ...posts.map((p) => p.id),
     );
     for (const row of rows) {
       const part: PostPart = { mime: row.mime, mimeType: row.mime, content: row.content };
+      if (row.name) part.name = row.name;
       const list = byPost.get(row.post_id);
       if (list) list.push(part);
       else byPost.set(row.post_id, [part]);
@@ -1568,6 +1665,7 @@ export class Store {
     const ranked = rankFeed(rows, degrees, stats, requested).slice(0, limit);
     const tournament = this.tournament();
     const rankById = new Map(tournament.map((p) => [p.id, p]));
+    const standingRanks = this.standingRankMap();
     const stake = this.cfg.vouchStake > 0 ? this.cfg.vouchStake : 25;
     const authorMeta = (authorId: string) => {
       const player = rankById.get(authorId);
@@ -1584,6 +1682,7 @@ export class Store {
         authorStanding: standing,
         power: Math.max(0, Math.floor(standing / stake)),
         rank: player?.rank ?? null,
+        standingRank: standingRanks.get(authorId) ?? this.standingRank(authorId),
         tieBreaks,
       };
     };
@@ -1643,7 +1742,9 @@ export class Store {
           likes: this.likeCount(r.id),
           liked: this.likedBy(viewerId, r.id),
           standing: meta.standing,
+          power: meta.power,
           rank: meta.rank,
+          standingRank: meta.standingRank,
           tieBreaks: meta.tieBreaks,
         };
         if (list) list.push(reply);
@@ -1751,8 +1852,8 @@ export class Store {
       id = Number(this.db.all<{ id: number }>("SELECT last_insert_rowid() AS id")[0]!.id);
       for (let i = 0; i < parts.length; i++) {
         this.db.run(
-          "INSERT INTO post_parts(post_id, idx, mime, content) VALUES (?, ?, ?, ?)",
-          id, i, parts[i].mime, parts[i].content,
+          "INSERT INTO post_parts(post_id, idx, mime, content, name) VALUES (?, ?, ?, ?, ?)",
+          id, i, parts[i].mime, parts[i].content, parts[i].name ?? null,
         );
       }
     });
@@ -1850,8 +1951,9 @@ export class Store {
     const existing = find();
     if (existing) return existing;
     const h = this.human(humanId);
-    if (h && h.id !== "radio" && (h.status === "probation" || h.status === "proven" || h.status === "disputed")) {
-      this.mintFork(humanId, h.proven_at ?? h.admitted_at ?? h.created_at ?? now);
+    if (h && h.id !== "radio" && h.status === "proven") {
+      const created = h.proven_at ?? h.admitted_at ?? h.created_at ?? now;
+      this.mintFork(humanId, created);
       return find();
     }
     return null;
@@ -1866,6 +1968,7 @@ export class Store {
     power: number;
     vouchStake: number;
     rank: number | null;
+    standingRank: number;
     rating: number;
     players: number;
     tieBreaks: TournamentTieBreaks;
@@ -1880,10 +1983,11 @@ export class Store {
     this.backfillForks(now);
     const forkRow = this.forkFor(humanId, now);
     const vc = this.db.all<{ created: number; used: number; unused: number; expired: number }>(
-      `SELECT COALESCE(SUM(max_uses), 0) AS created,
-         COALESCE(SUM(CASE WHEN uses_count > max_uses THEN max_uses ELSE uses_count END), 0) AS used,
-         COALESCE(SUM(CASE WHEN lock_state = 'locked' AND expires_at > ? THEN max_uses - uses_count ELSE 0 END), 0) AS unused,
-         COALESCE(SUM(CASE WHEN expires_at <= ? THEN max_uses - uses_count ELSE 0 END), 0) AS expired
+      `SELECT COUNT(*) AS created,
+         COALESCE(SUM(CASE WHEN uses_count >= max_uses THEN 1 ELSE 0 END), 0) AS used,
+         COALESCE(SUM(CASE WHEN lock_state = 'locked' AND expires_at > ? AND uses_count < max_uses
+                            AND used_at IS NULL THEN 1 ELSE 0 END), 0) AS unused,
+         COALESCE(SUM(CASE WHEN uses_count < max_uses AND expires_at <= ? THEN 1 ELSE 0 END), 0) AS expired
        FROM vouch_codes WHERE voucher_id = ?`,
       now, now, humanId,
     )[0];
@@ -1900,6 +2004,7 @@ export class Store {
       power: this.vouchPower(humanId),
       vouchStake: this.cfg.vouchStake > 0 ? this.cfg.vouchStake : 25,
       rank: rankInfo.rank,
+      standingRank: this.standingRank(humanId),
       rating: rankInfo.rating,
       players: rankInfo.players,
       tieBreaks: rankInfo.tieBreaks,
