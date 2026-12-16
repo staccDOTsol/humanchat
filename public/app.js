@@ -748,7 +748,7 @@
     if (!human) return;
     me = human;
     var power = powerFor(human);
-    var rank = human.standingRank != null ? human.standingRank : human.rank;
+    var rank = human.rank != null ? human.rank : human.standingRank;
     setText("chat-name", human.name);
     setText("chat-standing", human.standing);
     setText("chat-power", power);
@@ -756,11 +756,11 @@
     setText("chat-power-people", powerAffordText(power));
     setText("chat-invite-power", power);
     setText("chat-invite-people", power === 1 ? "person" : "people");
-    setText("chat-rank", rank != null ? "rank " + String(rank) : "rank –");
+    setText("chat-rank", rank != null ? "rank " + String(rank) : "unranked");
     if (el("feed-name")) setText("feed-name", human.name);
     if (el("feed-standing")) setText("feed-standing", human.standing);
     if (el("feed-power")) setText("feed-power", power);
-    if (el("feed-rank")) setText("feed-rank", rank != null ? "rank " + String(rank) : "rank –");
+    if (el("feed-rank")) setText("feed-rank", rank != null ? "rank " + String(rank) : "unranked");
     if (el("chat-presale-state")) el("chat-presale-state").textContent = human.presaleHeld ? "1 spot held" : "No spot held";
     if (el("chat-presale")) el("chat-presale").textContent = human.presaleHeld ? "Release spot" : "Hold my spot";
     setDoorsNav(human.status === "proven");
@@ -949,8 +949,8 @@
         el("chat-name").textContent = data.you.name;
         el("chat-standing").textContent = String(data.you.standing);
         if (typeof data.you.power === "number") el("chat-power").textContent = String(data.you.power);
-        var readyRank = data.you.standingRank != null ? data.you.standingRank : data.you.rank;
-        el("chat-rank").textContent = readyRank != null ? "rank " + String(readyRank) : "rank –";
+        var readyRank = data.you.rank != null ? data.you.rank : data.you.standingRank;
+        el("chat-rank").textContent = readyRank != null ? "rank " + String(readyRank) : "unranked";
         el("chat-input").disabled = false;
         el("chat-send").disabled = false;
         if (!data.you.fresh) el("chat-reauth").hidden = false;
@@ -1563,9 +1563,9 @@
       var replyMeta = document.createElement("span");
       replyMeta.className = "feed-post-standing";
       replyMeta.setAttribute("data-testid", "feed-reply-standing");
-      var replyRank = reply.standingRank != null ? reply.standingRank : reply.rank;
+      var replyRank = reply.rank != null ? reply.rank : reply.standingRank;
       replyMeta.textContent = "standing " + String(reply.standing) +
-        (replyRank ? " · rank " + String(replyRank) : "") +
+        " · " + (replyRank != null ? "rank " + String(replyRank) : "unranked") +
         " · power " + String(typeof reply.power === "number" ? reply.power : Math.max(0, Math.floor(reply.standing / 25)));
       top.appendChild(replyMeta);
     }
@@ -1583,8 +1583,8 @@
     var rank = document.createElement("span");
     rank.className = "pill rank-pill";
     rank.setAttribute("data-testid", "feed-post-rank");
-    var shownRank = post.standingRank != null ? post.standingRank : post.rank;
-    rank.textContent = shownRank ? "rank " + String(shownRank) : "rank –";
+    var shownRank = post.rank != null ? post.rank : post.standingRank;
+    rank.textContent = shownRank != null ? "rank " + String(shownRank) : "unranked";
     meta.appendChild(rank);
     var standingEl = document.createElement("span");
     standingEl.className = "feed-post-standing";
@@ -1955,7 +1955,7 @@
         el("feed-name").textContent = "Guest";
         el("feed-standing").textContent = "0";
         el("feed-power").textContent = "0";
-        el("feed-rank").textContent = "rank –";
+        el("feed-rank").textContent = "unranked";
       }
       var canPost = !!(human && (human.status === "probation" || human.status === "proven"));
       el("feed-input").disabled = !canPost;
@@ -2046,9 +2046,11 @@
     powerNote.className = "advanced-note";
     powerNote.textContent = "Power is how many vouches you can afford.";
     panel.appendChild(powerNote);
-    var standingRank = data.standingRank != null ? data.standingRank : data.rank;
-    if (standingRank) {
+    var standingRank = data.rank != null ? data.rank : data.standingRank;
+    if (standingRank != null) {
       advRow(panel, "Rank", "rank " + String(standingRank) + (data.players ? " of " + String(data.players) : ""));
+    } else {
+      advRow(panel, "Rank", "unranked");
     }
     if (data.rank) {
       var tie = data.tieBreaks || {};

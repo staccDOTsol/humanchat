@@ -141,7 +141,7 @@ function publicHuman(store: Store, h: Human, session?: SessionInfo | null, now =
     balance: store.balance(h.id),
     power: store.vouchPower(h.id),
     vouchStake: stake,
-    standingRank: store.standingRank(h.id),
+    standingRank: rankInfo.rank,
     rank: rankInfo.rank,
     players: rankInfo.players,
     vouchesReceived: rankInfo.vouchesReceived,
@@ -784,6 +784,7 @@ export class Ledger implements DurableObject {
     }
 
     if (mode === "chat") {
+      const rankInfo = store.tournamentRank(sess.human.id);
       safeSend(server, {
         type: "ready",
         mode: "chat",
@@ -794,8 +795,8 @@ export class Ledger implements DurableObject {
           status: sess.human.status,
           standing: store.balance(sess.human.id),
           power: store.vouchPower(sess.human.id),
-          standingRank: store.standingRank(sess.human.id),
-          rank: store.tournamentRank(sess.human.id).rank,
+          standingRank: rankInfo.rank,
+          rank: rankInfo.rank,
           vouchStake: store.cfg.vouchStake > 0 ? store.cfg.vouchStake : 25,
           freshUntil: sess.freshUntil,
           fresh: sess.freshUntil > now,

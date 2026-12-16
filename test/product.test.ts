@@ -300,11 +300,14 @@ describe("arbitrary MIME posts and reply/repost/quote", () => {
     const feed = store.feed(founder, 200, t + 1);
     expect(feed[0].author).toBe("radio");
     expect(feed[0].text).toBe("https://fullstacc.fun/stream");
+    expect(feed[0].rank).toBeNull();
+    expect(feed[0].standingRank).toBeNull();
+    expect(store.standingRank("radio")).toBeNull();
   });
 });
 
 describe("standing rank, power and probation forks", () => {
-  it("computes competition standing rank with ties and returns it from /api/me", async () => {
+  it("computes chess tournament rank and returns it from /api/me", async () => {
     const { store, raw, founderCode, founderCodeHash } = await makeStore({ disputeSeconds: 100 });
     const now = Date.now() - 3_600_000;
     const founder = await makeProvenFounder(store, founderCodeHash, now, 100_000);
@@ -329,7 +332,7 @@ describe("standing rank, power and probation forks", () => {
 
     expect(store.standingRank(founder)).toBe(1);
     expect(store.standingRank(a.humanId)).toBe(2);
-    expect(store.standingRank(b)).toBe(2);
+    expect(store.standingRank(b)).toBe(3);
     expect(store.standingRank(c)).toBe(4);
 
     // Removed humans do not count toward the table.

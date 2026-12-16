@@ -124,7 +124,7 @@ export interface FeedReply {
   standing: number;
   power: number;
   rank: number | null;
-  standingRank: number;
+  standingRank: number | null;
   tieBreaks: TournamentTieBreaks;
 }
 
@@ -152,7 +152,7 @@ export interface FeedPost {
   authorStanding: number;
   power: number;
   rank: number | null;
-  standingRank: number;
+  standingRank: number | null;
   tieBreaks: TournamentTieBreaks;
 }
 
@@ -423,43 +423,9 @@ export class Store {
     };
   }
 
-  private standingRankMap(): Map<string, number> {
-    const rows = this.db.all<{ id: string; standing: number }>(
-      `SELECT h.id AS id, COALESCE(SUM(l.delta), 0) AS standing
-       FROM humans h LEFT JOIN ledger l ON l.human_id = h.id
-       WHERE h.status IN ('probation', 'proven') AND h.id != 'radio'
-       GROUP BY h.id ORDER BY standing DESC, h.id ASC`,
-    );
-    const map = new Map<string, number>();
-    let lastStanding: number | null = null;
-    let lastRank = 0;
-    for (let i = 0; i < rows.length; i++) {
-      const standing = Number(rows[i].standing);
-      if (lastStanding === null || standing !== lastStanding) {
-        lastRank = i + 1;
-        lastStanding = standing;
-      }
-      map.set(rows[i].id, lastRank);
-    }
-    return map;
-  }
-
-  /** Competition standing rank among current (probation or proven) humans, excluding radio. Ties share a rank. */
-  standingRank(humanId: string): number {
-    const map = this.standingRankMap();
-    const rank = map.get(humanId);
-    if (rank !== undefined) return rank;
-    const myStanding = this.balance(humanId);
-    const higher = Number(this.db.all<{ c: number }>(
-      `SELECT COUNT(*) AS c FROM (
-         SELECT h.id AS id, COALESCE(SUM(l.delta), 0) AS standing
-         FROM humans h LEFT JOIN ledger l ON l.human_id = h.id
-         WHERE h.status IN ('probation', 'proven') AND h.id != 'radio'
-         GROUP BY h.id
-       ) WHERE standing > ?`,
-      myStanding,
-    )[0]?.c ?? 0);
-    return higher + 1;
+  /** Chess tournament rank for an admitted human, or null when not in the tournament. */
+  standingRank(humanId: string): number | null {
+    return this.tournament().find((p) => p.id === humanId)?.rank ?? null;
   }
 
   private ensureRadioFirstPost(): void {
@@ -1346,7 +1312,7 @@ export class Store {
       "SELECT id, room, human_id, name, text, created_at FROM messages WHERE room = ? ORDER BY id DESC LIMIT 200", room,
     );
     if (readerId) this.recordRoomReader(readerId, room);
-    const rankById = this.standingRankMap();
+    const rankById = new Map(this.tournament().map((p) => [p.id, p.rank]));
     const stake = this.cfg.vouchStake > 0 ? this.cfg.vouchStake : 25;
     const balanceRows = this.db.all<{ human_id: string; b: number }>(
       "SELECT human_id, COALESCE(SUM(delta), 0) AS b FROM ledger GROUP BY human_id",
@@ -1409,7 +1375,7 @@ export class Store {
         id, room, author: humanId, name: h.name, text, at: now,
         standing,
         power: Math.max(0, Math.floor(standing / stake)),
-        rank: this.standingRank(humanId),
+        rank: this.tournamentRank(humanId).rank,
       },
     };
   }
@@ -1666,7 +1632,6 @@ export class Store {
     const ranked = rankFeed(rows, degrees, stats, requested).slice(0, limit);
     const tournament = this.tournament();
     const rankById = new Map(tournament.map((p) => [p.id, p]));
-    const standingRanks = this.standingRankMap();
     const stake = this.cfg.vouchStake > 0 ? this.cfg.vouchStake : 25;
     const authorMeta = (authorId: string) => {
       const player = rankById.get(authorId);
@@ -1683,7 +1648,7 @@ export class Store {
         authorStanding: standing,
         power: Math.max(0, Math.floor(standing / stake)),
         rank: player?.rank ?? null,
-        standingRank: standingRanks.get(authorId) ?? this.standingRank(authorId),
+        standingRank: player?.rank ?? null,
         tieBreaks,
       };
     };
@@ -1969,7 +1934,7 @@ export class Store {
     power: number;
     vouchStake: number;
     rank: number | null;
-    standingRank: number;
+    standingRank: number | null;
     rating: number;
     players: number;
     tieBreaks: TournamentTieBreaks;
@@ -2005,7 +1970,7 @@ export class Store {
       power: this.vouchPower(humanId),
       vouchStake: this.cfg.vouchStake > 0 ? this.cfg.vouchStake : 25,
       rank: rankInfo.rank,
-      standingRank: this.standingRank(humanId),
+      standingRank: rankInfo.rank,
       rating: rankInfo.rating,
       players: rankInfo.players,
       tieBreaks: rankInfo.tieBreaks,
