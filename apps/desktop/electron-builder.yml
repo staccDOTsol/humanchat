@@ -20,6 +20,10 @@ extraResources:
       - "**/*"
   - from: ../../rails
     to: humanchat-rails
+  - from: ../../prover
+    to: prover
+    filter:
+      - "**/*"
     filter:
       - "*.py"
       - "!test_*.py"

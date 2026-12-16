@@ -310,6 +310,63 @@
     }, 100);
   }
 
+
+  var scoringProgressId = null;
+  var scoringStartedAt = 0;
+  var scoringDone = 0;
+  var SCORING_ESTIMATE_MS = 12000;
+
+  function scoringEtaText(seconds) {
+    if (seconds <= 0) return "Probably takes another few seconds.";
+    if (seconds === 1) return "Probably takes another 1 second.";
+    return "Probably takes another " + seconds + " seconds.";
+  }
+
+  function renderScoringProgress() {
+    var box = el("scoring-progress");
+    var fill = el("scoring-fill");
+    var eta = el("scoring-eta");
+    if (!box || !fill || !eta) return;
+    var elapsed = Date.now() - scoringStartedAt;
+    var byTime = elapsed / SCORING_ESTIMATE_MS;
+    var byChecks = scoringDone / 3;
+    var portion = Math.max(byTime, byChecks);
+    if (portion > 0.95) portion = 0.95;
+    fill.style.width = Math.round(portion * 100) + "%";
+    var leftMs = SCORING_ESTIMATE_MS - elapsed;
+    var leftChecks = Math.max(0, 3 - scoringDone) * 4000;
+    var remain = Math.max(leftMs, scoringDone > 0 ? leftChecks : leftMs);
+    if (scoringDone >= 3) remain = 0;
+    eta.textContent = scoringEtaText(Math.ceil(remain / 1000));
+  }
+
+  function startScoringProgress() {
+    stopScoringProgress(false);
+    scoringStartedAt = Date.now();
+    scoringDone = 0;
+    var box = el("scoring-progress");
+    if (box) box.hidden = false;
+    renderScoringProgress();
+    scoringProgressId = setInterval(renderScoringProgress, 250);
+  }
+
+  function stopScoringProgress(hide) {
+    if (scoringProgressId) {
+      clearInterval(scoringProgressId);
+      scoringProgressId = null;
+    }
+    if (hide !== false) {
+      var box = el("scoring-progress");
+      if (box) box.hidden = true;
+    }
+  }
+
+  function noteScoringCheck() {
+    scoringDone += 1;
+    if (scoringDone > 3) scoringDone = 3;
+    renderScoringProgress();
+  }
+
   function setDots(state) {
     for (var i = 0; i < 3; i++) {
       var dot = document.querySelector('[data-testid="prover-dot-' + i + '"]');
@@ -344,6 +401,7 @@
       var data;
       try { data = JSON.parse(ev.data); } catch (e) { return; }
       if (data.type === "question") {
+        stopScoringProgress(true);
         interviewFinished = false;
         interviewReconnects = 0;
         var keepAnswer = interviewQuestionIndex === data.index ? el("interview-answer").value : "";
@@ -370,7 +428,9 @@
         el("interview-send").disabled = true;
         setMsg("interview-status", "Checking your answers.");
         setDots("pending");
+        startScoringProgress();
       } else if (data.type === "prover") {
+        noteScoringCheck();
         var dot = document.querySelector('[data-testid="prover-dot-' + data.index + '"]');
         if (dot) {
           dot.classList.remove("green", "red", "pending");
@@ -379,6 +439,7 @@
       } else if (data.type === "done") {
         interviewFinished = true;
         stopInterviewTimer();
+        stopScoringProgress(true);
         if (data.admitted) {
           setMsg("interview-status", "You are in.");
           if (data.cleared) location.href = "/chat";

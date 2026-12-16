@@ -64,3 +64,7 @@ adapter) plus the scoped-nullifier pattern in `src/tickets.ts` (domain-separated
 from the spec). The vendored VouchGraph's 5-per-30-day budget is not used because the spec
 requires a stricter single-live-code + locked-stake rule; the ledger implements that tree.
 This project is Apache-2.0; see `LICENSE`.
+
+## Interview prover stack
+
+The local prover lives in `prover/`. Desktop packages it as an extra resource, and the Android and iOS apps carry the same files. Live scoring uses `PROVER_URL`.
