@@ -36,7 +36,7 @@
   "vars": {
     "RP_ID": "humanchat.fyi",
     "ORIGIN": "https://humanchat.fyi",
-    "PROVER_URL": "https://aichat.fyi",
+    "PROVER_URL": "https://humanchat-prover.surebets.fun",
     "DISPUTE_SECONDS": "86400",
     "FOUNDER_STANDING": "1000",
     "STANDING_PER_DAY": "3",
