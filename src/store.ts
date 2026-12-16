@@ -355,6 +355,7 @@ export class Store {
     this.ensurePieceGroupColumns();
     this.backfillVouchRedemptions();
     this.ensureRadioFirstPost();
+    this.restoreTruncatedPowerReply();
     this.backfillForks();
   }
 
@@ -378,6 +379,28 @@ export class Store {
     if (!postCols.includes("piece_group")) this.db.run("ALTER TABLE post_parts ADD COLUMN piece_group INTEGER");
     const messageCols = this.db.all<{ name: string }>("PRAGMA table_info(message_parts)").map((c) => c.name);
     if (!messageCols.includes("piece_group")) this.db.run("ALTER TABLE message_parts ADD COLUMN piece_group INTEGER");
+  }
+
+
+  private restoreTruncatedPowerReply(): void {
+    const truncated = "Power is how many vouches you can afford. It is your standing divided by 25, rounded down.";
+    const full = [
+      "Power is how many vouches you can afford. It is your standing divided by 25, rounded down.",
+      "",
+      "The founder starts with 1000 standing, which is 40 power. Everyone else starts with 0 standing, so 0 power. Being vouched in does not give the new person any standing.",
+      "",
+      "A proven person earns 3 standing per UTC day, up to 100 standing total from these daily earnings. To earn it, they have to post in a room that day, and at least 2 other admitted people from different invite branches have to have posted in that same room that day. People still on probation do not earn this.",
+      "",
+      "Making an invite locks 25 standing for each use, so each use costs 1 power while it is locked. Unused uses come back if the invite expires or is cancelled. A used vouch comes back to the voucher after 14 days, as long as the person they vouched for is not removed.",
+      "",
+      "Each like, reply, repost, or quote costs the person doing it 1 standing, if they have any. Taking a like back returns that 1. If someone you vouched for is removed, and your 25 was already returned, you lose 25. The person who vouched for you loses 10. A false flag costs the flagger 5 standing.",
+      "",
+      "In Advanced, power is also priced in BTC. Your standing is treated as that many QWEN, and the QWEN-BTC index converts it to BTC.",
+    ].join("\n");
+    this.db.run(
+      "UPDATE message_vouches SET text = ? WHERE kind = 'reply' AND text = ?",
+      full, truncated,
+    );
   }
 
   private ensureMessagePartsTable(): void {

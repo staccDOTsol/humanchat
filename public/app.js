@@ -274,7 +274,7 @@
   function updateInterviewCount() {
     var input = el("interview-answer");
     var count = el("interview-count");
-    if (input && count) count.textContent = String(input.value.length) + " / 280";
+    if (input && count) count.textContent = String(input.value.length);
   }
 
   function updateInterviewProgress(index) {
@@ -1386,7 +1386,7 @@
   }
 
   function postMsgFor(code) {
-    if (code === "length") return "Keep it under 280.";
+    if (code === "length") return "That text is too long.";
     if (code === "bad_parent") return "That post is gone.";
     if (code === "bad_repost") return "That post cannot be reposted.";
     if (code === "bad_quote") return "That post cannot be quoted.";
