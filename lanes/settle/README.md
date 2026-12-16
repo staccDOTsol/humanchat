@@ -22,8 +22,16 @@ and disabled by default (see below).
    pending intent-only rows; and projects real `vouch_lock`,
    `vouch_unlock`/`vouch_expire`/`vouch_cancel`, `vouch_slash` and
    `chain_slash` deltas into the vouch/slash ledger without inventing
-   balances. Same-id identical replay is a no-op; same-id changed content is
-   rejected with `ConflictingReplayError`. See SCHEMA.md section 1.7.
+   balances. Every real ledger row with an integer delta (including
+   `founder_standing`, `daily_earn`, `false_flag` and unknown kinds) updates
+   that human's standing total = sum of signed deltas. The operator ledger
+   snapshot exposes `standing`, chess-tournament `rank` (competition ranking
+   1, 2, 2, 4 by descending standing, recomputed on every change) and `power`
+   (`max(0, floor(standing / 25))`, the number of 25-standing vouches
+   affordable). Synthetic outbox vouch rows do not feed standing, so a real
+   ledger vouch is never counted twice. Same-id identical replay is a no-op;
+   same-id changed content is rejected with `ConflictingReplayError`. See
+   SCHEMA.md section 1.7.
 2. **Parity engine** (`settle/parity.py`): integer-only quote book and cycle
    finder. Detects triangular (3-edge) and cross-pair (2-edge crossed venue or
    4+-edge) gaps after `fee_bps` and `risk_bps`, plus 2-hop synthetic vs.

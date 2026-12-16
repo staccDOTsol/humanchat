@@ -35,9 +35,9 @@ class AdapterError(ValueError):
     """Raised when a source row/file cannot be adapted."""
 
 
-# Real ledger kinds that are recognised by humanchat.  Only the vouch/slash
-# subset becomes vouch-ledger projection rows; the rest are recorded as
-# ignored settlement intents.
+# Real ledger kinds that are recognised by humanchat.  The vouch/slash subset
+# becomes vouch-ledger projection rows; every ledger row also carries a signed
+# standing delta that updates the human's standing total.
 REAL_LEDGER_KINDS = frozenset({
     "vouch_lock", "vouch_unlock", "vouch_expire", "vouch_cancel",
     "vouch_slash", "chain_slash", "false_flag", "daily_earn", "founder_standing",
@@ -167,12 +167,16 @@ def _parse_payload(payload: Any) -> Any:
 
 
 def _ignored(source: str, row_id: str, source_kind: str, human_id: str,
-             reason: str, ts: int, fingerprint: str) -> Dict[str, Any]:
-    return {
+             reason: str, ts: int, fingerprint: str,
+             delta: Optional[int] = None) -> Dict[str, Any]:
+    out = {
         "id": row_id, "kind": "ignored_intent", "source": source,
         "source_kind": source_kind[:128], "human_id": human_id,
         "reason": reason[:256], "ts": ts, "source_fingerprint": fingerprint,
     }
+    if delta is not None:
+        out["delta"] = delta
+    return out
 
 
 def adapt_outbox_row(row: Mapping[str, Any]) -> Dict[str, Any]:
@@ -280,9 +284,13 @@ def adapt_ledger_row(row: Mapping[str, Any]) -> Dict[str, Any]:
             "source_fingerprint": fp,
         }
 
+    # Non-vouch ledger rows still carry a signed standing delta for the human.
+    # They stay intent-only (no swaps/quotes/plans/fund movement) but the
+    # delta is passed through so the ledger can maintain standing/rank/power.
     reason = ("unknown ledger kind" if kind not in REAL_LEDGER_KINDS
-              else "ledger kind is not a vouch/slash settlement kind")
-    return _ignored("ledger", internal_id, kind, human, reason, created, fp)
+              else "ledger standing delta (intent-only)")
+    return _ignored("ledger", internal_id, kind, human, reason, created, fp,
+                    delta=delta)
 
 
 def adapt_row(row: Any, *, source: Optional[str] = None) -> Dict[str, Any]:

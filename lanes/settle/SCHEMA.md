@@ -212,11 +212,33 @@ balance or substitutes a default stake: it uses the row's own `delta` (and
 | `vouch_lock` | `standing_vouch_lock` | `vouch_lock` | must be `< 0`; `amount = -delta`, added to locked stake and keyed by `(human_id, ref)` |
 | `vouch_unlock`, `vouch_expire`, `vouch_cancel` | `standing_vouch_release` | `unlock` | must be `> 0`; matches `(human_id, ref)` locked stake and releases up to that stake; the full recorded delta is credited to free standing, never more |
 | `vouch_slash`, `chain_slash` | `standing_vouch_slash` | `slash` | must be `< 0`; `amount = -delta`, debited from locked stake then free standing; balances clamp at zero and `uncovered` is recorded rather than inventing funds |
-| `daily_earn`, `founder_standing`, `false_flag`, any unknown kind | `ignored_intent` | — | recorded with `source="ledger"`, `source_kind`, `human_id`, `reason`; no balance or swap is created |
+| `daily_earn`, `founder_standing`, `false_flag`, any unknown ledger kind | `ignored_intent` | — | recorded with `source="ledger"`, `source_kind`, `human_id`, `reason` and the row's signed `delta`; no swap/quote/plan/fund movement is created, but the delta updates standing |
 
 The mapped ledger rows are visible in the ledger snapshot under
 `vouch_ledger`, with `source_stakes` holding remaining reference-keyed locked
-stakes.
+stakes. Every real ledger row delta is also recorded in `standing_ledger`.
+
+#### Standing, tournament rank, and power
+
+* `standing[human]` = sum of signed `delta` values from every real humanchat
+  ledger row applied for that human (`founder_standing`, `daily_earn`,
+  `false_flag`, `vouch_lock`, `vouch_unlock`, `vouch_expire`, `vouch_cancel`,
+  `vouch_slash`, `chain_slash`, and any other real ledger kind with an integer
+  delta). A vouch lock's negative delta therefore lowers available standing.
+  Internal synthetic outbox vouch rows (`voucher`/`newcomer`/`fork`) never
+  change `standing`, so a real ledger vouch present alongside a synthetic row
+  is counted once.
+* `rank[human]` = competition rank by standing, highest first: `1 + count of
+  humans with strictly higher standing` (ties share a rank: 1, 2, 2, 4).
+  Recomputed whenever any standing changes; includes every human who appeared
+  in a standing-bearing real ledger row (even with delta 0).
+* `power[human]` = `floor(standing / 25)` for positive standing, `0` for
+  standing `<= 0`; 25 is the vouch stake.
+* The operator ledger snapshot exposes all three maps (`standing`, `rank`,
+  `power`); the human-facing projection is unchanged (`{"message":
+  "Settlement is handled out of sight."}`) and never contains them.
+* Same-id identical replay does not add the delta twice; same-id conflicting
+  content raises `ConflictingReplayError` and leaves standing unchanged.
 
 #### Idempotent replay and conflicting replay
 

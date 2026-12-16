@@ -2,7 +2,11 @@
 
 The ledger keeps the standing/vouch side of settlement:
 
-* ``locked[human]`` / ``free[human]`` integer standing amounts;
+* ``locked[human]`` / ``free[human]`` vouch stake amounts;
+* ``standing[human]``: sum of signed deltas from every real humanchat ledger
+  row applied for that human (including founder/daily/false-flag/vouch rows),
+  with ``rank`` (competition ranking, highest standing first) and ``power``
+  (``max(0, standing // 25)``) recomputed after every standing change;
 * one :class:`Vouch` per vouch lock (voucher -> newcomer's fork);
 * ``holdings[(voucher, ticker)]``: a voucher's holding in the fork it vouched
   for.  Unlocking releases the locked standing but the holding stays until the
@@ -63,6 +67,14 @@ class Ledger:
     def __init__(self) -> None:
         self.free: Dict[str, int] = {}
         self.locked: Dict[str, int] = {}
+        # Standing is reconstructed only from real humanchat ledger deltas.
+        # Synthetic internal outbox vouch rows never touch these totals, so a
+        # real ledger vouch that also appears as an outbox row is not counted
+        # twice.
+        self.standing: Dict[str, int] = {}
+        self.rank: Dict[str, int] = {}
+        self.power: Dict[str, int] = {}
+        self.standing_ledger: Dict[str, Dict[str, Any]] = {}
         self.vouches: Dict[Tuple[str, str, str, str], Vouch] = {}
         self.holdings: Dict[Tuple[str, str], int] = {}
         self.delisted_tickers: Set[str] = set()
@@ -84,6 +96,42 @@ class Ledger:
 
     def free_of(self, human: str) -> int:
         return self.free.get(human, 0)
+
+    def standing_of(self, human: str) -> int:
+        return self.standing.get(human, 0)
+
+    def rank_of(self, human: str) -> Optional[int]:
+        return self.rank.get(human)
+
+    def power_of(self, human: str) -> int:
+        return self.power.get(human, 0)
+
+    def _record_standing(self, row_id: str, source_kind: str, human: str,
+                         delta: int) -> None:
+        """Apply one real ledger delta once and recompute ranks and power."""
+        self.standing[human] = self.standing.get(human, 0) + delta
+        self.standing_ledger[row_id] = {
+            "id": row_id, "kind": source_kind, "human_id": human,
+            "delta": delta, "status": "pending",
+        }
+        self._recompute_ranks()
+
+    def _recompute_ranks(self) -> None:
+        """Competition rank (1, 2, 2, 4) and vouch power for every human."""
+        ordered = sorted(self.standing.items(), key=lambda kv: (-kv[1], kv[0]))
+        ranks: Dict[str, int] = {}
+        last_score: Optional[int] = None
+        last_rank = 0
+        for index, (human, score) in enumerate(ordered):
+            if last_score is None or score != last_score:
+                last_rank = index + 1
+                last_score = score
+            ranks[human] = last_rank
+        self.rank = ranks
+        # 25 is the vouch stake; power is how many vouches standing can afford.
+        self.power = {
+            human: max(0, score // 25) for human, score in self.standing.items()
+        }
 
     def holding_of(self, voucher: str, ticker: str) -> int:
         return self.holdings.get((voucher, ticker), 0)
@@ -108,6 +156,12 @@ class Ledger:
         return {
             "free": dict(sorted(self.free.items())),
             "locked": dict(sorted(self.locked.items())),
+            "standing": dict(sorted(self.standing.items())),
+            "rank": dict(sorted(self.rank.items())),
+            "power": dict(sorted(self.power.items())),
+            "standing_ledger": {
+                k: dict(v) for k, v in sorted(self.standing_ledger.items())
+            },
             "vouches": {
                 "|".join(k): asdict(v) for k, v in sorted(self.vouches.items())
             },
@@ -355,14 +409,24 @@ class Ledger:
 
         Ignored intents never become swaps, plans, holdings or balance moves.
         """
-        self.ignored_intents[row["id"]] = {
+        entry = {
             "id": row["id"], "kind": "ignored_intent", "status": "pending",
             "source": row["source"], "source_kind": row["source_kind"],
             "human_id": row.get("human_id", ""), "reason": row.get("reason", ""),
             "ts": row["ts"],
         }
+        if "delta" in row:
+            entry["delta"] = row["delta"]
+        self.ignored_intents[row["id"]] = entry
+        effects = ["ignored_intent_recorded"]
+        human = row.get("human_id", "")
+        if "delta" in row and human:
+            self._record_standing(
+                row["id"], row["source_kind"], human, row["delta"],
+            )
+            effects.append("standing_updated")
         return ApplyResult(row_id=row["id"], kind="ignored_intent", applied=True,
-                           duplicate=False, effects=("ignored_intent_recorded",))
+                           duplicate=False, effects=tuple(effects))
 
     def _apply_standing_lock(self, row: Dict[str, Any]) -> ApplyResult:
         human = row["human_id"]
@@ -376,8 +440,10 @@ class Ledger:
             "human_id": human, "delta": -amount, "amount": amount,
             "ref": ref, "ts": row["ts"], "status": "pending",
         }
+        self._record_standing(row["id"], row["source_kind"], human, -amount)
         return ApplyResult(row_id=row["id"], kind="standing_vouch_lock", applied=True,
-                           duplicate=False, effects=("vouch_ledger_recorded", "locked_stake"))
+                           duplicate=False, effects=("vouch_ledger_recorded", "locked_stake",
+                                                     "standing_updated"))
 
     def _apply_standing_release(self, row: Dict[str, Any]) -> ApplyResult:
         human = row["human_id"]
@@ -406,8 +472,10 @@ class Ledger:
             "released_from_locked": released, "ref": ref, "ts": row["ts"],
             "status": "pending",
         }
+        self._record_standing(row["id"], row["source_kind"], human, amount)
         return ApplyResult(row_id=row["id"], kind="standing_vouch_release", applied=True,
-                           duplicate=False, effects=("vouch_ledger_recorded", "stake_released"))
+                           duplicate=False, effects=("vouch_ledger_recorded", "stake_released",
+                                                     "standing_updated"))
 
     def _apply_standing_slash(self, row: Dict[str, Any]) -> ApplyResult:
         human = row["human_id"]
@@ -443,5 +511,7 @@ class Ledger:
             "uncovered": remaining, "ref": row.get("ref", ""), "ts": row["ts"],
             "status": "pending",
         }
+        self._record_standing(row["id"], row["source_kind"], human, -amount)
         return ApplyResult(row_id=row["id"], kind="standing_vouch_slash", applied=True,
-                           duplicate=False, effects=("vouch_ledger_recorded", "stake_forfeited"))
+                           duplicate=False, effects=("vouch_ledger_recorded", "stake_forfeited",
+                                                     "standing_updated"))

@@ -33,7 +33,7 @@ _ALLOWED = {
     "fork_delisted": _COMMON | {"fork", "ticker"},
     "presale_hold": _COMMON | {"human_id", "source_status"},
     "presale_cancel": _COMMON | {"human_id", "source_status"},
-    "ignored_intent": _COMMON | {"source", "source_kind", "human_id", "reason"},
+    "ignored_intent": _COMMON | {"source", "source_kind", "human_id", "reason", "delta"},
     "standing_vouch_lock": _COMMON | {"human_id", "amount", "ref", "source_kind"},
     "standing_vouch_release": _COMMON | {"human_id", "amount", "ref", "source_kind"},
     "standing_vouch_slash": _COMMON | {"human_id", "amount", "ref", "source_kind"},
@@ -169,6 +169,11 @@ def validate_row(row: Any) -> Dict[str, Any]:
         if not isinstance(reason, str) or len(reason) > 256:
             raise SchemaError("reason: expected a string of at most 256 chars")
         out["reason"] = reason
+        if "delta" in row and row["delta"] is not None:
+            delta = row["delta"]
+            if not _is_int(delta):
+                raise SchemaError("delta: expected an integer")
+            out["delta"] = delta
     elif kind in ("standing_vouch_lock", "standing_vouch_release", "standing_vouch_slash"):
         out["human_id"] = _check_str(row, "human_id", ID_RE)
         out["amount"] = _check_amount(row)
