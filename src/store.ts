@@ -290,6 +290,7 @@ export class Store {
     this.ensureVouchUseColumns();
     this.ensurePostEngageColumns();
     this.ensurePostPartNameColumn();
+    this.ensureMessageVouchTable();
     this.backfillVouchRedemptions();
     this.ensureRadioFirstPost();
     this.backfillForks();
@@ -308,6 +309,17 @@ export class Store {
     const cols = this.db.all<{ name: string }>("PRAGMA table_info(posts)").map((c) => c.name);
     if (!cols.includes("repost_of")) this.db.run("ALTER TABLE posts ADD COLUMN repost_of INTEGER");
     if (!cols.includes("quote_of")) this.db.run("ALTER TABLE posts ADD COLUMN quote_of INTEGER");
+  }
+
+  private ensureMessageVouchTable(): void {
+    this.db.execScript(`CREATE TABLE IF NOT EXISTS message_vouches (
+      message_id INTEGER NOT NULL,
+      human_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      text TEXT,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (message_id, human_id, kind)
+    )`);
   }
 
   private ensurePostPartNameColumn(): void {
@@ -1307,6 +1319,9 @@ export class Store {
   history(room: string, readerId?: string): {
     id: number; room: string; author: string; name: string; text: string; at: number;
     standing: number; power: number; rank: number | null;
+    likes: number; replies: number; reposts: number; quotes: number; vouches: number;
+    liked: boolean; replied: boolean; reposted: boolean; quoted: boolean;
+    noVouch: boolean;
   }[] {
     const rows = this.db.all<{ id: number; room: string; human_id: string; name: string; text: string; created_at: number }>(
       "SELECT id, room, human_id, name, text, created_at FROM messages WHERE room = ? ORDER BY id DESC LIMIT 200", room,
@@ -1319,13 +1334,48 @@ export class Store {
     );
     const balances = new Map<string, number>();
     for (const r of balanceRows) balances.set(r.human_id, Number(r.b ?? 0));
+    const authors = this.db.all<{ id: string; voucher_id: string | null }>("SELECT id, voucher_id FROM humans");
+    const voucherOf = new Map<string, string | null>();
+    for (const a of authors) voucherOf.set(a.id, a.voucher_id);
+    const engageRows = this.db.all<{ message_id: number; human_id: string; kind: string }>(
+      "SELECT message_id, human_id, kind FROM message_vouches",
+    );
+    const engage = new Map<number, { likes: number; replies: number; reposts: number; quotes: number; liked: boolean; replied: boolean; reposted: boolean; quoted: boolean }>();
+    for (const row of engageRows) {
+      const id = Number(row.message_id);
+      let cur = engage.get(id);
+      if (!cur) {
+        cur = { likes: 0, replies: 0, reposts: 0, quotes: 0, liked: false, replied: false, reposted: false, quoted: false };
+        engage.set(id, cur);
+      }
+      const mine = !!readerId && row.human_id === readerId;
+      if (row.kind === "like") { cur.likes++; if (mine) cur.liked = true; }
+      else if (row.kind === "reply") { cur.replies++; if (mine) cur.replied = true; }
+      else if (row.kind === "repost") { cur.reposts++; if (mine) cur.reposted = true; }
+      else if (row.kind === "quote") { cur.quotes++; if (mine) cur.quoted = true; }
+    }
     const decorate = (m: { id: number; room: string; author: string; name: string; text: string; at: number }) => {
       const standing = balances.get(m.author) ?? 0;
+      const e = engage.get(m.id) ?? { likes: 0, replies: 0, reposts: 0, quotes: 0, liked: false, replied: false, reposted: false, quoted: false };
+      const vouches = e.likes + e.replies + e.reposts + e.quotes;
+      const voucherId = voucherOf.get(m.author) ?? null;
+      const founder = m.author !== "radio" && voucherId === null;
+      const authorVouched = founder || (typeof voucherId === "string" && voucherId.length > 0);
       return {
         ...m,
         standing,
         power: Math.max(0, Math.floor(standing / stake)),
         rank: rankById.get(m.author) ?? null,
+        likes: e.likes,
+        replies: e.replies,
+        reposts: e.reposts,
+        quotes: e.quotes,
+        vouches,
+        liked: e.liked,
+        replied: e.replied,
+        reposted: e.reposted,
+        quoted: e.quoted,
+        noVouch: !authorVouched && vouches === 0,
       };
     };
     const mapped = rows.reverse().map((r) => decorate({
@@ -1629,7 +1679,7 @@ export class Store {
       if (stats.has(row.author)) continue;
       stats.set(row.author, authorRankStats(row.author, humans, ledger, now));
     }
-    const ranked = rankFeed(rows, degrees, stats, requested).slice(0, limit);
+    let ranked = rankFeed(rows, degrees, stats, requested).slice(0, limit);
     const tournament = this.tournament();
     const rankById = new Map(tournament.map((p) => [p.id, p]));
     const stake = this.cfg.vouchStake > 0 ? this.cfg.vouchStake : 25;
@@ -1731,6 +1781,22 @@ export class Store {
       )[0];
       if (stored) ranked.unshift({ ...stored, degree: 0 } as typeof ranked[number]);
     }
+    if (requested === "default") {
+      const voucherRows = this.db.all<{ id: string; voucher_id: string | null }>("SELECT id, voucher_id FROM humans");
+      const voucherOf = new Map<string, string | null>();
+      for (const row of voucherRows) voucherOf.set(row.id, row.voucher_id);
+      const kept = ranked.filter((post) => {
+        if (post.author === "radio") return true;
+        if (viewerId && post.author === viewerId) return true;
+        const voucherId = voucherOf.get(post.author) ?? null;
+        const founder = post.author !== "radio" && voucherId === null;
+        if (founder || (typeof voucherId === "string" && voucherId.length > 0)) return true;
+        const replies = (repliesByParent.get(post.id) || []).length;
+        const likes = likeCounts.get(post.id) ?? 0;
+        return replies + likes > 0;
+      });
+      ranked = kept;
+    }
     const partsByPostPinned = this.partsForPosts(ranked);
     return ranked.map((p) => {
       const repostOf = p.repost_of == null ? null : Number(p.repost_of);
@@ -1824,6 +1890,45 @@ export class Store {
       }
     });
     return { ok: true, post: { id } };
+  }
+
+  engageMessage(humanId: string, messageId: number, kind: string, now: number, text = ""): {
+    ok: true; likes: number; replies: number; reposts: number; quotes: number; vouches: number;
+    liked: boolean; replied: boolean; reposted: boolean; quoted: boolean;
+  } | { ok: false; reason: string } {
+    const h = this.human(humanId);
+    if (!h || (h.status !== "probation" && h.status !== "proven")) return { ok: false, reason: "auth" };
+    if (!Number.isInteger(messageId) || messageId < 1) return { ok: false, reason: "bad_message" };
+    if (kind !== "like" && kind !== "reply" && kind !== "repost" && kind !== "quote") return { ok: false, reason: "bad_kind" };
+    const msg = this.db.all<{ id: number }>("SELECT id FROM messages WHERE id = ?", messageId)[0];
+    if (!msg) return { ok: false, reason: "bad_message" };
+    const existing = this.db.all<{ kind: string }>(
+      "SELECT kind FROM message_vouches WHERE message_id = ? AND human_id = ? AND kind = ?",
+      messageId, humanId, kind,
+    )[0];
+    if (kind === "like" && existing) {
+      this.db.run("DELETE FROM message_vouches WHERE message_id = ? AND human_id = ? AND kind = ?", messageId, humanId, kind);
+    } else if (!existing) {
+      const body = kind === "reply" || kind === "quote" ? String(text || "").slice(0, 500) : null;
+      if ((kind === "reply" || kind === "quote") && !String(text || "").trim()) return { ok: false, reason: "length" };
+      this.db.run(
+        "INSERT OR IGNORE INTO message_vouches(message_id, human_id, kind, text, created_at) VALUES (?, ?, ?, ?, ?)",
+        messageId, humanId, kind, body, now,
+      );
+    }
+    const counts = { likes: 0, replies: 0, reposts: 0, quotes: 0, liked: false, replied: false, reposted: false, quoted: false };
+    const rows = this.db.all<{ human_id: string; kind: string }>(
+      "SELECT human_id, kind FROM message_vouches WHERE message_id = ?",
+      messageId,
+    );
+    for (const row of rows) {
+      const mine = row.human_id === humanId;
+      if (row.kind === "like") { counts.likes++; if (mine) counts.liked = true; }
+      else if (row.kind === "reply") { counts.replies++; if (mine) counts.replied = true; }
+      else if (row.kind === "repost") { counts.reposts++; if (mine) counts.reposted = true; }
+      else if (row.kind === "quote") { counts.quotes++; if (mine) counts.quoted = true; }
+    }
+    return { ok: true, ...counts, vouches: counts.likes + counts.replies + counts.reposts + counts.quotes };
   }
 
   toggleLike(humanId: string, postId: number, now: number): { ok: true; liked: boolean; likes: number } | { ok: false; reason: string } {

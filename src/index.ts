@@ -320,6 +320,18 @@ export class Ledger implements DurableObject {
 
     const route = method + " " + path;
     try {
+      const messageAction = method === "POST" ? path.match(/^\/api\/messages\/(\d+)\/(like|reply|repost|quote)$/) : null;
+      if (messageAction) {
+        const sess = await this.sessionFrom(request, store, now);
+        if (!sess) return fail("auth", 401);
+        if (sess.human.status !== "probation" && sess.human.status !== "proven") return fail("not_allowed", 403);
+        const messageId = Number(messageAction[1]);
+        const kind = messageAction[2];
+        const text = typeof body.text === "string" ? body.text : "";
+        const res = store.engageMessage(sess.human.id, messageId, kind, now, text);
+        if (!res.ok) return fail(res.reason, res.reason === "auth" ? 401 : 400);
+        return json(res);
+      }
       const idAction = method === "POST" ? path.match(/^\/api\/(?:posts|feed)\/(\d+)\/(like|repost|quote)$/) : null;
       if (idAction) {
         const sess = await this.sessionFrom(request, store, now);
@@ -391,7 +403,8 @@ export class Ledger implements DurableObject {
           const roomRaw = new URL(request.url).searchParams.get("room") || "lounge";
           const room = roomRaw.trim().toLowerCase();
           if (!/^[a-z0-9-]{1,32}$/.test(room)) return fail("room", 400);
-          return json({ ok: true, room, messages: store.history(room) });
+          const sess = await this.sessionFrom(request, store, now);
+          return json({ ok: true, room, messages: store.history(room, sess ? sess.human.id : undefined) });
         }
         case "POST /api/join/options": {
           const code = typeof body.code === "string" ? body.code.trim() : "";

@@ -705,6 +705,113 @@
       text.textContent = msg.text;
       li.appendChild(text);
     }
+    var actions = document.createElement("div");
+    actions.className = "feed-post-actions msg-actions";
+    actions.setAttribute("data-testid", "chat-message-engagements");
+    function vouchCount(n) { return n ? " " + String(n) : ""; }
+    var replyBtn = document.createElement("button");
+    replyBtn.type = "button";
+    replyBtn.className = "secondary";
+    replyBtn.setAttribute("data-testid", "chat-message-reply");
+    replyBtn.textContent = "Reply" + vouchCount(msg.replies);
+    var likeBtn = document.createElement("button");
+    likeBtn.type = "button";
+    likeBtn.className = msg.liked ? "secondary liked" : "secondary";
+    likeBtn.setAttribute("data-testid", "chat-message-like");
+    likeBtn.textContent = (msg.liked ? "Liked" : "Like") + vouchCount(msg.likes);
+    var repostBtn = document.createElement("button");
+    repostBtn.type = "button";
+    repostBtn.className = "secondary";
+    repostBtn.setAttribute("data-testid", "chat-message-repost");
+    repostBtn.textContent = (msg.reposted ? "Reposted" : "Repost") + vouchCount(msg.reposts);
+    var quoteBtn = document.createElement("button");
+    quoteBtn.type = "button";
+    quoteBtn.className = "secondary";
+    quoteBtn.setAttribute("data-testid", "chat-message-quote");
+    quoteBtn.textContent = (msg.quoted ? "Quoted" : "Quote post") + vouchCount(msg.quotes);
+    var vouchBit = document.createElement("span");
+    vouchBit.className = "msg-vouch-count";
+    vouchBit.setAttribute("data-testid", "chat-message-vouches");
+    var vouchTotal = typeof msg.vouches === "number" ? msg.vouches : 0;
+    vouchBit.textContent = String(vouchTotal) + (vouchTotal === 1 ? " vouch" : " vouches");
+    actions.appendChild(replyBtn);
+    actions.appendChild(likeBtn);
+    actions.appendChild(repostBtn);
+    actions.appendChild(quoteBtn);
+    actions.appendChild(vouchBit);
+    li.appendChild(actions);
+
+    var replyForm = document.createElement("form");
+    replyForm.className = "composer";
+    replyForm.hidden = true;
+    var replyInput = document.createElement("input");
+    replyInput.type = "text";
+    replyInput.maxLength = 500;
+    replyInput.placeholder = "Reply";
+    replyInput.setAttribute("aria-label", "Reply");
+    var replySend = document.createElement("button");
+    replySend.type = "submit";
+    replySend.className = "secondary";
+    replySend.textContent = "Reply";
+    replyForm.appendChild(replyInput);
+    replyForm.appendChild(replySend);
+    li.appendChild(replyForm);
+
+    var quoteForm = document.createElement("form");
+    quoteForm.className = "composer";
+    quoteForm.hidden = true;
+    var quoteInput = document.createElement("input");
+    quoteInput.type = "text";
+    quoteInput.maxLength = 500;
+    quoteInput.placeholder = "Quote post";
+    quoteInput.setAttribute("aria-label", "Quote post");
+    var quoteSend = document.createElement("button");
+    quoteSend.type = "submit";
+    quoteSend.className = "secondary";
+    quoteSend.textContent = "Quote post";
+    quoteForm.appendChild(quoteInput);
+    quoteForm.appendChild(quoteSend);
+    li.appendChild(quoteForm);
+
+    function applyEngagement(data) {
+      likeBtn.className = data.liked ? "secondary liked" : "secondary";
+      likeBtn.textContent = (data.liked ? "Liked" : "Like") + vouchCount(data.likes);
+      replyBtn.textContent = "Reply" + vouchCount(data.replies);
+      repostBtn.textContent = (data.reposted ? "Reposted" : "Repost") + vouchCount(data.reposts);
+      quoteBtn.textContent = (data.quoted ? "Quoted" : "Quote post") + vouchCount(data.quotes);
+      var total = typeof data.vouches === "number" ? data.vouches : 0;
+      vouchBit.textContent = String(total) + (total === 1 ? " vouch" : " vouches");
+      msg.vouches = total;
+      msg.noVouch = false;
+    }
+    function sendEngagement(kind, text) {
+      return api("/api/messages/" + String(msg.id) + "/" + kind, text === undefined ? {} : { text: text }).then(applyEngagement).catch(function (err) {
+        setMsg("chat-msg", err && err.code === "auth" ? "Sign in to vouch." : "Could not save that vouch.", true);
+      });
+    }
+    likeBtn.addEventListener("click", function () { sendEngagement("like"); });
+    repostBtn.addEventListener("click", function () { sendEngagement("repost"); });
+    replyBtn.addEventListener("click", function () {
+      replyForm.hidden = !replyForm.hidden;
+      if (!replyForm.hidden) replyInput.focus();
+    });
+    quoteBtn.addEventListener("click", function () {
+      quoteForm.hidden = !quoteForm.hidden;
+      if (!quoteForm.hidden) quoteInput.focus();
+    });
+    replyForm.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var text = replyInput.value.trim();
+      if (!text) return;
+      sendEngagement("reply", text).then(function () { replyInput.value = ""; replyForm.hidden = true; });
+    });
+    quoteForm.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var text = quoteInput.value.trim();
+      if (!text) return;
+      sendEngagement("quote", text).then(function () { quoteInput.value = ""; quoteForm.hidden = true; });
+    });
+
     list.appendChild(li);
     while (list.children.length > 200) {
       var drop = list.firstChild;
@@ -717,8 +824,15 @@
   function renderMessages(list) {
     var container = el("chat-messages");
     while (container.firstChild) container.removeChild(container.firstChild);
-    setEmptyState(!list || list.length === 0);
-    for (var i = 0; i < list.length; i++) appendMessage(list[i]);
+    var visible = [];
+    for (var v = 0; v < (list || []).length; v++) {
+      var item = list[v];
+      var own = !!(me && item.author === me.id);
+      if (item.noVouch && !own) continue;
+      visible.push(item);
+    }
+    setEmptyState(visible.length === 0);
+    for (var i = 0; i < visible.length; i++) appendMessage(visible[i]);
     var msgMatch = location.pathname.match(/^\/chat\/[a-z0-9-]{1,32}\/m\/(\d+)/);
     var hashMatch = location.hash.match(/^#message-(\d+)/);
     var mid = msgMatch ? msgMatch[1] : (hashMatch ? hashMatch[1] : "");
@@ -965,7 +1079,7 @@
         if (location.pathname !== roomPath) history.pushState({}, "", roomPath);
         renderMessages(data.messages || []);
       } else if (data.type === "message") {
-        appendMessage(data.message);
+        if (!(data.message && data.message.noVouch && !(me && data.message.author === me.id))) appendMessage(data.message);
         if (me && data.message.author === me.id && chatAwaiting) {
           chatAwaiting = false;
           chatPrev = "";

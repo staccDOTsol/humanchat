@@ -178,6 +178,15 @@ CREATE TABLE IF NOT EXISTS likes (
   created_at INTEGER NOT NULL,
   PRIMARY KEY (post_id, human_id)
 );
+CREATE TABLE IF NOT EXISTS message_vouches (
+  message_id INTEGER NOT NULL,
+  human_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  text TEXT,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (message_id, human_id, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_message_vouches_message ON message_vouches(message_id);
 CREATE INDEX IF NOT EXISTS idx_likes_post ON likes(post_id);
 CREATE TABLE IF NOT EXISTS room_daily (
   day TEXT NOT NULL,
