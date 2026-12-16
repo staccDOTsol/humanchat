@@ -114,6 +114,11 @@ export interface FeedPost {
   degree: number | null;
   parts: PostPart[];
   replies: FeedReply[];
+  repostOf?: number | null;
+  quoteOf?: number | null;
+  source?: { id: number; author: string; name: string; text: string; parts: PostPart[] } | null;
+  reposts?: number;
+  quotes?: number;
 }
 
 export const ALLOWED_POST_MIMES = [
@@ -142,7 +147,7 @@ function utf8Bytes(text: string): number {
 }
 
 interface StoredPostPart {
-  mime: PostMime;
+  mime: string;
   content: string;
 }
 
@@ -165,15 +170,15 @@ function normalizePostParts(
       const raw = item as Record<string, unknown>;
       const rawMime = raw.mime ?? raw.mimeType ?? raw.type;
       if (typeof rawMime !== "string") return { ok: false, reason: "bad_mime" };
-      const mime = rawMime.trim().toLowerCase();
-      if (!ALLOWED_MIME_SET.has(mime)) return { ok: false, reason: "bad_mime" };
+      const mime = rawMime.trim().toLowerCase().split(";")[0].trim();
+      if (!/^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$/.test(mime)) return { ok: false, reason: "bad_mime" };
       const content = raw.content ?? raw.data;
       if (typeof content !== "string" || content.length < 1) return { ok: false, reason: "length" };
       const bytes = utf8Bytes(content);
       if (bytes > MAX_PART_BYTES) return { ok: false, reason: "part_size" };
       total += bytes;
       if (total > MAX_POST_BYTES) return { ok: false, reason: "post_size" };
-      parts.push({ mime: mime as PostMime, content });
+      parts.push({ mime, content });
     }
     if (parts.every((p) => p.mime === "text/plain" && p.content.trim().length === 0)) {
       return { ok: false, reason: "length" };
@@ -238,9 +243,79 @@ export class Store {
     this.cap = this.cfg.presaleCap;
 
     db.execScript(SCHEMA);
+    this.ensureVouchUseColumns();
+    this.ensurePostEngageColumns();
+    this.ensureChessColumn();
     this.ensureRadioFirstPost();
+    this.ensureAdmittedForks();
   }
 
+
+
+  private ensureVouchUseColumns(): void {
+    const cols = this.db.all<{ name: string }>("PRAGMA table_info(vouch_codes)").map((c) => c.name);
+    if (!cols.includes("max_uses")) this.db.run("ALTER TABLE vouch_codes ADD COLUMN max_uses INTEGER NOT NULL DEFAULT 1");
+    if (!cols.includes("uses_count")) this.db.run("ALTER TABLE vouch_codes ADD COLUMN uses_count INTEGER NOT NULL DEFAULT 0");
+  }
+
+  private ensurePostEngageColumns(): void {
+    const cols = this.db.all<{ name: string }>("PRAGMA table_info(posts)").map((c) => c.name);
+    if (!cols.includes("repost_of")) this.db.run("ALTER TABLE posts ADD COLUMN repost_of INTEGER");
+    if (!cols.includes("quote_of")) this.db.run("ALTER TABLE posts ADD COLUMN quote_of INTEGER");
+  }
+
+  private ensureChessColumn(): void {
+    const cols = this.db.all<{ name: string }>("PRAGMA table_info(humans)").map((c) => c.name);
+    if (!cols.includes("elo_delta")) this.db.run("ALTER TABLE humans ADD COLUMN elo_delta REAL NOT NULL DEFAULT 0");
+  }
+
+  private mintFork(humanId: string, now: number): void {
+    if (!humanId || humanId === "radio") return;
+    const commitment = forkCommitment(this.cfg.forkSecret, humanId);
+    this.db.run(
+      "INSERT OR IGNORE INTO forks(human_id, commitment, status, created) VALUES (?, ?, 'minted', ?)",
+      humanId, commitment, now,
+    );
+  }
+
+  private ensureAdmittedForks(): void {
+    const now = Date.now();
+    const rows = this.db.all<{ id: string }>(
+      "SELECT id FROM humans WHERE status IN ('probation', 'proven', 'disputed') AND id != 'radio'",
+    );
+    for (const row of rows) this.mintFork(row.id, now);
+  }
+
+  chessRating(humanId: string): number {
+    const row = this.db.all<{ elo_delta: number }>("SELECT elo_delta FROM humans WHERE id = ?", humanId)[0];
+    const delta = Number(row?.elo_delta ?? 0);
+    return Math.round((this.balance(humanId) + (Number.isFinite(delta) ? delta : 0)) * 10) / 10;
+  }
+
+  tournamentRank(humanId: string): { rank: number; rating: number; players: number } {
+    const rating = this.chessRating(humanId);
+    const rows = this.db.all<{ id: string }>(
+      "SELECT id FROM humans WHERE status IN ('probation', 'proven', 'disputed') AND id != 'radio'",
+    );
+    let better = 0;
+    for (const row of rows) {
+      if (row.id === humanId) continue;
+      if (this.chessRating(row.id) > rating) better += 1;
+    }
+    return { rank: better + 1, rating, players: rows.length };
+  }
+
+  recordEngagement(actorId: string, authorId: string): void {
+    if (!actorId || !authorId || actorId === authorId || authorId === "radio" || actorId === "radio") return;
+    const ra = this.chessRating(authorId);
+    const rb = this.chessRating(actorId);
+    const expectedAuthor = 1 / (1 + Math.pow(10, (rb - ra) / 400));
+    const k = 32;
+    const authorNext = k * (1 - expectedAuthor);
+    const actorNext = k * (0 - (1 - expectedAuthor));
+    this.db.run("UPDATE humans SET elo_delta = COALESCE(elo_delta, 0) + ? WHERE id = ?", authorNext, authorId);
+    this.db.run("UPDATE humans SET elo_delta = COALESCE(elo_delta, 0) + ? WHERE id = ?", actorNext, actorId);
+  }
 
   private ensureRadioFirstPost(): void {
     const stream = "https://fullstacc.fun/stream";
@@ -355,36 +430,41 @@ export class Store {
     if (this.founderSlotOpen(codeHash)) {
       return { kind: "founder" };
     }
-    const row = this.db.all<{ voucher_id: string; lock_state: string; used_at: number | null; expires_at: number }>(
-      "SELECT voucher_id, lock_state, used_at, expires_at FROM vouch_codes WHERE code_hash = ?",
+    const row = this.db.all<{ voucher_id: string; lock_state: string; used_at: number | null; expires_at: number; max_uses: number; uses_count: number }>(
+      "SELECT voucher_id, lock_state, used_at, expires_at, max_uses, uses_count FROM vouch_codes WHERE code_hash = ?",
       codeHash,
     )[0];
-    if (!row || row.used_at !== null || row.lock_state !== "locked" || row.expires_at <= now) return null;
+    if (!row || row.lock_state !== "locked" || row.expires_at <= now) return null;
+    const maxUses = Number(row.max_uses ?? 1);
+    const usesCount = Number(row.uses_count ?? 0);
+    if (usesCount >= maxUses) return null;
+    if (row.used_at !== null && maxUses <= 1) return null;
     const voucher = this.human(row.voucher_id);
     if (!voucher || voucher.status !== "proven" || voucher.frozen) return null;
     return { kind: "vouch", voucherId: row.voucher_id };
   }
 
-  createVouch(voucherId: string, codeHash: string, now: number): { ok: true; expiresAt: number } | { ok: false; error: string } {
+  vouchPower(humanId: string): number {
+    const stake = this.cfg.vouchStake > 0 ? this.cfg.vouchStake : 25;
+    return Math.max(0, Math.floor(this.balance(humanId) / stake));
+  }
+
+  createVouch(voucherId: string, codeHash: string, now: number, uses = 1): { ok: true; expiresAt: number; uses: number } | { ok: false; error: string } {
     this.unlockExpired(now);
     const h = this.human(voucherId);
     if (!h || h.status !== "proven") return { ok: false, error: "proven_only" };
     if (h.frozen) return { ok: false, error: "frozen" };
     if (this.balance(voucherId) < this.cfg.vouchStake) return { ok: false, error: "standing" };
-    const live = this.db.all(
-      "SELECT code_hash FROM vouch_codes WHERE voucher_id = ? AND lock_state = 'locked' AND used_at IS NULL AND expires_at > ?",
-      voucherId, now,
-    )[0];
-    if (live) return { ok: false, error: "live_code" };
+    const maxUses = Number.isInteger(uses) && uses >= 1 ? uses : 1;
     const expiresAt = now + CODE_TTL_MS;
     this.db.tx(() => {
       this.db.run(
-        "INSERT INTO vouch_codes(code_hash, voucher_id, created_at, expires_at, lock_state) VALUES (?, ?, ?, ?, 'locked')",
-        codeHash, voucherId, now, expiresAt,
+        "INSERT INTO vouch_codes(code_hash, voucher_id, created_at, expires_at, lock_state, max_uses, uses_count) VALUES (?, ?, ?, ?, 'locked', ?, 0)",
+        codeHash, voucherId, now, expiresAt, maxUses,
       );
       this.db.run("INSERT INTO ledger(human_id, delta, kind, ref, created_at) VALUES (?, ?, 'vouch_lock', ?, ?)", voucherId, -this.cfg.vouchStake, codeHash, now);
     });
-    return { ok: true, expiresAt };
+    return { ok: true, expiresAt, uses: maxUses };
   }
 
   private cancelUnusedCodes(voucherId: string, now: number): void {
@@ -823,8 +903,12 @@ export class Store {
         const valid = this.validateCodeHash(p.codeHash, now);
         if (!valid || valid.kind !== "vouch") throw new StoreError("code_used");
         const n = this.db.run(
-          "UPDATE vouch_codes SET used_at = ?, used_by = ? WHERE code_hash = ? AND used_at IS NULL AND lock_state = 'locked' AND expires_at > ?",
-          now, p.humanId, p.codeHash, now,
+          `UPDATE vouch_codes
+           SET uses_count = uses_count + 1,
+               used_by = ?,
+               used_at = CASE WHEN uses_count + 1 >= max_uses THEN ? ELSE used_at END
+           WHERE code_hash = ? AND lock_state = 'locked' AND expires_at > ? AND uses_count < max_uses`,
+          p.humanId, now, p.codeHash, now,
         );
         if (n !== 1) throw new StoreError("code_used");
       }
@@ -865,6 +949,7 @@ export class Store {
     if (!h || h.status !== "applicant") throw new StoreError("not_applicant");
     this.db.tx(() => {
       this.db.run("UPDATE humans SET status = 'probation', admitted_at = ? WHERE id = ?", now, humanId);
+      this.mintFork(humanId, now);
       let auto: string | null = scripted ? "scripted" : null;
       if (h.voucher_id) {
         const prior = this.db.all<{ ip_prefix: string; admitted_at: number }>(
@@ -1190,6 +1275,10 @@ export class Store {
         );
       }
     });
+    if (parentId !== null) {
+      const author = this.db.all<{ human_id: string }>("SELECT human_id FROM posts WHERE id = ?", parentId)[0];
+      if (author) this.recordEngagement(humanId, author.human_id);
+    }
     return {
       ok: true,
       post: {
@@ -1235,8 +1324,8 @@ export class Store {
     const requested = normalizeFeedPreset(preset);
     const humans = this.db.all<RankingHuman>("SELECT id, voucher_id, status FROM humans");
     const degrees = vouchDegrees(viewerId, humans);
-    const rows = this.db.all<{ id: number; author: string; name: string; text: string; created_at: number }>(
-      `SELECT p.id, p.human_id AS author, h.name, p.text, p.created_at
+    const rows = this.db.all<{ id: number; author: string; name: string; text: string; created_at: number; repost_of: number | null; quote_of: number | null }>(
+      `SELECT p.id, p.human_id AS author, h.name, p.text, p.created_at, p.repost_of, p.quote_of
        FROM posts p JOIN humans h ON h.id = p.human_id
        WHERE p.parent_id IS NULL AND h.status != 'removed'`,
     );
@@ -1290,16 +1379,97 @@ export class Store {
       if (stored) ranked.unshift({ ...stored, degree: 0 } as typeof ranked[number]);
     }
     const partsByPostPinned = this.partsForPosts(ranked);
-    return ranked.map((p) => ({
-      id: p.id,
-      author: p.author,
-      name: p.name,
-      text: p.text,
-      at: p.created_at,
-      degree: p.degree,
-      parts: partsByPostPinned.get(p.id) ?? partsByPost.get(p.id) ?? [],
-      replies: repliesByParent.get(p.id) ?? [],
-    }));
+    return ranked.map((p) => {
+      const repostOf = p.repost_of == null ? null : Number(p.repost_of);
+      const quoteOf = p.quote_of == null ? null : Number(p.quote_of);
+      const sourceId = repostOf || quoteOf;
+      let source: { id: number; author: string; name: string; text: string; parts: PostPart[] } | null = null;
+      if (sourceId) {
+        const src = this.db.all<{ id: number; author: string; name: string; text: string }>(
+          `SELECT p.id, p.human_id AS author, h.name, p.text
+           FROM posts p JOIN humans h ON h.id = p.human_id WHERE p.id = ?`,
+          sourceId,
+        )[0];
+        if (src) {
+          const srcParts = this.partsForPosts([src]);
+          source = { id: src.id, author: src.author, name: src.name, text: src.text, parts: srcParts.get(src.id) ?? [] };
+        }
+      }
+      const counts = this.db.all<{ reposts: number; quotes: number }>(
+        `SELECT
+           COALESCE(SUM(CASE WHEN repost_of = ? THEN 1 ELSE 0 END), 0) AS reposts,
+           COALESCE(SUM(CASE WHEN quote_of = ? THEN 1 ELSE 0 END), 0) AS quotes
+         FROM posts WHERE repost_of = ? OR quote_of = ?`,
+        p.id, p.id, p.id, p.id,
+      )[0];
+      return {
+        id: p.id,
+        author: p.author,
+        name: p.name,
+        text: p.text,
+        at: p.created_at,
+        degree: p.degree,
+        parts: partsByPostPinned.get(p.id) ?? partsByPost.get(p.id) ?? [],
+        replies: repliesByParent.get(p.id) ?? [],
+        repostOf,
+        quoteOf,
+        source,
+        reposts: Number(counts?.reposts ?? 0),
+        quotes: Number(counts?.quotes ?? 0),
+      };
+    });
+  }
+
+  engagePost(
+    humanId: string,
+    kind: "repost" | "quote",
+    targetId: number,
+    rawText: unknown,
+    now: number,
+    rawParts?: unknown,
+  ): { ok: true; post: { id: number } } | { ok: false; reason: string } {
+    const h = this.human(humanId);
+    if (!h || (h.status !== "probation" && h.status !== "proven")) return { ok: false, reason: "auth" };
+    if (!Number.isInteger(targetId) || targetId < 1) return { ok: false, reason: "bad_parent" };
+    const target = this.db.all<{ id: number; human_id: string; parent_id: number | null; status: string }>(
+      "SELECT p.id, p.human_id, p.parent_id, h.status FROM posts p JOIN humans h ON h.id = p.human_id WHERE p.id = ?",
+      targetId,
+    )[0];
+    if (!target || target.status === "removed") return { ok: false, reason: "bad_parent" };
+    const rootId = target.parent_id == null ? target.id : target.parent_id;
+    let text = "";
+    let parts: StoredPostPart[] = [];
+    if (kind === "quote") {
+      const normalized = normalizePostParts(rawParts, rawText);
+      if (!normalized.ok) return normalized;
+      text = normalized.text;
+      parts = normalized.parts;
+    } else {
+      const existing = this.db.all<{ id: number }>(
+        "SELECT id FROM posts WHERE human_id = ? AND repost_of = ? LIMIT 1",
+        humanId, rootId,
+      )[0];
+      if (existing) return { ok: true, post: { id: existing.id } };
+      text = "";
+      parts = [];
+    }
+    let id = 0;
+    this.db.tx(() => {
+      this.db.run(
+        "INSERT INTO posts(human_id, parent_id, text, created_at, repost_of, quote_of) VALUES (?, NULL, ?, ?, ?, ?)",
+        humanId, text, now, kind === "repost" ? rootId : null, kind === "quote" ? rootId : null,
+      );
+      id = Number(this.db.all<{ id: number }>("SELECT last_insert_rowid() AS id")[0]!.id);
+      for (let i = 0; i < parts.length; i++) {
+        this.db.run(
+          "INSERT INTO post_parts(post_id, idx, mime, content) VALUES (?, ?, ?, ?)",
+          id, i, parts[i].mime, parts[i].content,
+        );
+      }
+    });
+    const author = this.db.all<{ human_id: string }>("SELECT human_id FROM posts WHERE id = ?", rootId)[0];
+    if (author) this.recordEngagement(humanId, author.human_id);
+    return { ok: true, post: { id } };
   }
 
   // ---- pseudonym ----
@@ -1363,6 +1533,11 @@ export class Store {
   advancedFor(humanId: string, now: number): {
     fork: { commitment: string; status: string } | null;
     balance: number;
+    power: number;
+    vouchStake: number;
+    rank: number;
+    rating: number;
+    players: number;
     vouches: { created: number; used: number; unused: number; expired: number };
     slashes: { count: number; rows: { kind: string; delta: number; created_at: number }[] };
     swaps: { available: false };
@@ -1386,6 +1561,11 @@ export class Store {
     return {
       fork: forkRow ? { commitment: forkRow.commitment, status: forkRow.status } : null,
       balance: this.balance(humanId),
+      power: this.vouchPower(humanId),
+      vouchStake: this.cfg.vouchStake > 0 ? this.cfg.vouchStake : 25,
+      rank: this.tournamentRank(humanId).rank,
+      rating: this.tournamentRank(humanId).rating,
+      players: this.tournamentRank(humanId).players,
       vouches: {
         created: Number(vc?.created ?? 0),
         used: Number(vc?.used ?? 0),

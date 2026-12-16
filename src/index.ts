@@ -114,7 +114,13 @@ function publicHuman(store: Store, h: Human, session?: SessionInfo | null, now =
     name: h.name,
     nameEdited: h.name_edited === 1,
     status: h.status,
-    standing: store.balance(h.id),
+    standing: store.chessRating(h.id),
+    balance: store.balance(h.id),
+    power: store.vouchPower(h.id),
+    vouchStake: 25,
+    rank: store.tournamentRank(h.id).rank,
+    rating: store.chessRating(h.id),
+    players: store.tournamentRank(h.id).players,
     freshUntil: session?.freshUntil ?? 0,
     fresh: !!session && session.freshUntil > now,
     presaleHeld: store.presaleHeld(h.id),
@@ -510,6 +516,22 @@ export class Ledger implements DurableObject {
           const sess = await this.sessionFrom(request, store, now);
           if (!sess) return fail("auth", 401);
           if (sess.human.status !== "probation" && sess.human.status !== "proven") return fail("not_allowed", 403);
+          const repostOf = body.repostOf ?? body.repost_of ?? null;
+          const quoteOf = body.quoteOf ?? body.quote_of ?? null;
+          if (repostOf !== null || quoteOf !== null) {
+            const kind = repostOf !== null ? "repost" : "quote";
+            const target = Number(repostOf !== null ? repostOf : quoteOf);
+            let quoteParts = body.parts;
+            if (quoteParts === undefined && (body.mime !== undefined || body.mimeType !== undefined || body.type !== undefined)) {
+              quoteParts = [{ mime: body.mime ?? body.mimeType ?? body.type, content: body.content ?? body.data }];
+            }
+            const engaged = store.engagePost(sess.human.id, kind, target, body.text, now, quoteParts);
+            if (!engaged.ok) {
+              const status = engaged.reason === "rate" ? 429 : engaged.reason === "auth" ? 401 : 400;
+              return fail(engaged.reason, status);
+            }
+            return json({ ok: true, post: engaged.post });
+          }
           const parent = body.parentId ?? body.parent_id ?? body.replyTo ?? null;
           let rawParts = body.parts;
           if (rawParts === undefined && (body.mime !== undefined || body.mimeType !== undefined || body.type !== undefined)) {
@@ -526,14 +548,17 @@ export class Ledger implements DurableObject {
           const sess = await this.sessionFrom(request, store, now);
           if (!sess) return fail("auth", 401);
           if (sess.human.status !== "proven") return fail("proven_only", 403);
+          const rawUses = body.uses;
+          const uses = rawUses === undefined || rawUses === null || rawUses === "" ? 1 : Number(rawUses);
+          if (!Number.isInteger(uses) || uses < 1 || uses > 1000000) return fail("uses", 400);
           const code = randomB64u(16);
-          const res = store.createVouch(sess.human.id, sha256HexSync(code), now);
+          const res = store.createVouch(sess.human.id, sha256HexSync(code), now, uses);
           if (!res.ok) {
             const status = res.error === "live_code" ? 409 : 403;
             return fail(res.error, status);
           }
           await this.schedule(store, now);
-          return json({ ok: true, code, path: "/v/" + code, expiresAt: res.expiresAt });
+          return json({ ok: true, code, path: "/v/" + code, expiresAt: res.expiresAt, uses: res.uses, power: store.vouchPower(sess.human.id) });
         }
         case "POST /api/flag": {
           const sess = await this.sessionFrom(request, store, now);

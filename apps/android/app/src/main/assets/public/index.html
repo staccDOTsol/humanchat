@@ -233,6 +233,11 @@
 
       <div id="chat-vouch-row" class="inline-panel" hidden>
         <p class="honest-note">Inviting someone puts your standing behind them. If they turn out to be fake, you lose standing.</p>
+        <label for="chat-vouch-uses">Uses</label>
+        <div class="row tight">
+          <input id="chat-vouch-uses" data-testid="chat-vouch-uses" type="number" min="1" max="1000000" step="1" value="1" inputmode="numeric">
+          <button id="chat-vouch-make" class="secondary" type="button" data-testid="chat-vouch-make-btn">Create invite</button>
+        </div>
         <label for="chat-vouch-link">Invite link</label>
         <input id="chat-vouch-link" data-testid="chat-vouch-link" readonly>
       </div>
@@ -301,7 +306,7 @@
         <label class="sr-only" for="feed-input">Write a post</label>
         <textarea id="feed-input" data-testid="feed-input" rows="1" maxlength="280" placeholder="Write a post" spellcheck="false" disabled></textarea>
         <button id="feed-attach-btn" class="secondary attach-btn" type="button" data-testid="feed-attach-btn" aria-label="Attach files">Attach</button>
-        <input id="feed-files" class="sr-only" data-testid="feed-files" type="file" multiple accept="text/plain,image/png,image/jpeg,image/webp,image/gif,audio/mpeg,audio/ogg,application/json" tabindex="-1">
+        <input id="feed-files" class="sr-only" data-testid="feed-files" type="file" multiple accept="*/*" tabindex="-1">
         <button id="feed-post-btn" class="primary" type="submit" data-testid="feed-post-btn" disabled>Post</button>
       </form>
       <div id="feed-attachments" class="feed-attachments" data-testid="feed-attachments" hidden></div>
