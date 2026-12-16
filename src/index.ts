@@ -827,17 +827,7 @@ export class Ledger implements DurableObject {
         safeSend(ws, { type: "error", code: "room" });
         return;
       }
-      if (room !== "lounge") {
-        const humans = new Set<string>();
-        for (const otherWs of this.ctx.getWebSockets()) {
-          const other = otherWs.deserializeAttachment() as WsAttachment | null;
-          if (other && other.mode === "chat" && other.room === room) humans.add(other.humanId);
-        }
-        if (!humans.has(att.humanId) && humans.size >= 50) {
-          safeSend(ws, { type: "error", code: "room_full" });
-          return;
-        }
-      }
+      // No room size cap. Lounge and named rooms both accept everyone who joins.
       store.deleteChatDraft(att.wsId);
       att.room = room;
       ws.serializeAttachment(att);
