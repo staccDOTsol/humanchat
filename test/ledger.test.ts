@@ -43,7 +43,7 @@ describe("ledger, standing and vouch stake", () => {
     expect(store.ledgerRows(child.humanId)).toEqual([]);
     const fork = store.forkFor(child.humanId)!;
     expect(fork.status).toBe("minted");
-    expect(fork.created).toBe(t + 1000 + 100_001);
+    expect(fork.created).toBe(t + 1000);
     expect(fork.commitment).toMatch(/^[0-9a-f]{64}$/);
     expect(forkSecret).toBe("test-ticket-secret");
 

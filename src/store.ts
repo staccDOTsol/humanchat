@@ -347,14 +347,14 @@ export class Store {
   }
 
   /**
-   * Mint a fork row for every proven human who lacks one, including
-   * legacy rows inserted before fork minting existed.
+   * Mint a fork row for every admitted human who lacks one, including
+   * legacy rows inserted before admission started minting forks.
    */
   backfillForks(now: number = Date.now()): void {
     const rows = this.db.all<{ id: string; proven_at: number | null; admitted_at: number | null; created_at: number }>(
       `SELECT h.id, h.proven_at, h.admitted_at, h.created_at
        FROM humans h
-       WHERE h.status = 'proven' AND h.id != 'radio'
+       WHERE h.status IN ('probation', 'proven', 'disputed') AND h.id != 'radio'
          AND NOT EXISTS (SELECT 1 FROM forks f WHERE f.human_id = h.id)`,
     );
     for (const row of rows) {
@@ -1139,6 +1139,7 @@ export class Store {
     if (!h || h.status !== "applicant") throw new StoreError("not_applicant");
     this.db.tx(() => {
       this.db.run("UPDATE humans SET status = 'probation', admitted_at = ? WHERE id = ?", now, humanId);
+      this.mintFork(humanId, now);
       let auto: string | null = scripted ? "scripted" : null;
       if (h.voucher_id) {
         const prior = this.db.all<{ ip_prefix: string; admitted_at: number }>(
@@ -1951,7 +1952,7 @@ export class Store {
     const existing = find();
     if (existing) return existing;
     const h = this.human(humanId);
-    if (h && h.id !== "radio" && h.status === "proven") {
+    if (h && h.id !== "radio" && (h.status === "proven" || h.status === "probation" || h.status === "disputed")) {
       const created = h.proven_at ?? h.admitted_at ?? h.created_at ?? now;
       this.mintFork(humanId, created);
       return find();

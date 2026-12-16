@@ -108,6 +108,25 @@ interface SessionInfo {
 
 
 
+/** QWEN-BTC index is sats per QWEN. Standing is priced as that many QWEN, arb'd to BTC. */
+async function vouchPowerBtc(balance: number): Promise<number | null> {
+  try {
+    const res = await fetch("https://aichat.fyi/graph/exchange.json?view=catalog", {
+      headers: { accept: "application/json" },
+    });
+    if (!res.ok) return null;
+    const data = await res.json() as { markets?: { symbol?: string; index_price?: number }[] };
+    const market = (data.markets ?? []).find((m) => m.symbol === "QWEN-BTC");
+    const satsPer = Number(market?.index_price);
+    if (!Number.isFinite(satsPer) || satsPer <= 0) return null;
+    const amount = Number(balance);
+    if (!Number.isFinite(amount)) return null;
+    return (amount * satsPer) / 100000000;
+  } catch {
+    return null;
+  }
+}
+
 function publicHuman(store: Store, h: Human, session?: SessionInfo | null, now = Date.now()): Record<string, unknown> {
   const active = store.latestActiveInterview(h.id);
   const dispute = h.status === "disputed" ? store.openDisputeFor(h.id) : null;
@@ -340,7 +359,9 @@ export class Ledger implements DurableObject {
         case "GET /api/advanced": {
           const sess = await this.sessionFrom(request, store, now);
           if (!sess) return fail("auth", 401);
-          return json({ ok: true, ...store.advancedFor(sess.human.id, now) });
+          const advanced = store.advancedFor(sess.human.id, now);
+          const powerBtc = await vouchPowerBtc(advanced.balance);
+          return json({ ok: true, ...advanced, powerBtc });
         }
         case "GET /api/feed":
         case "GET /api/posts": {

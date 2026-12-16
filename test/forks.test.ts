@@ -12,14 +12,17 @@ describe("forks, outbox and public fork list", () => {
     const v = await makeVouch(store, f, t);
     const child = joiner(store, f, "", v.codeHash, t, { ipPrefix: "10.150.0.0/24" }).humanId;
 
-    // A probation human does not claim a fork yet.
-    expect(store.forkFor(child)).toBeNull();
+    // Admission already mints the probation human's fork row.
+    const admittedFork = store.forkFor(child)!;
+    expect(admittedFork.status).toBe("minted");
+    expect(admittedFork.created).toBe(t);
+    expect(admittedFork.commitment).toBe(forkCommitment(forkSecret, child));
 
     // Make the fork insert fail during promotion: promotion must roll back completely (same transaction).
     raw.exec("CREATE TRIGGER fail_fork BEFORE INSERT ON forks BEGIN SELECT RAISE(ABORT, 'fork_fail'); END");
     expect(() => store.processDue(t + 100_001)).toThrow();
     expect(store.human(child)!.status).toBe("probation");
-    expect(store.db.all("SELECT id FROM forks WHERE human_id = ?", child)).toHaveLength(0);
+    expect(store.db.all("SELECT id FROM forks WHERE human_id = ?", child)).toHaveLength(1);
     expect(store.balance(child)).toBe(0);
     raw.exec("DROP TRIGGER fail_fork");
 
@@ -28,7 +31,7 @@ describe("forks, outbox and public fork list", () => {
     const forks = raw.prepare("SELECT human_id, commitment, status, created FROM forks WHERE human_id = ?").all(child) as any[];
     expect(forks).toHaveLength(1);
     expect(forks[0].status).toBe("minted");
-    expect(forks[0].created).toBe(t + 100_001);
+    expect(forks[0].created).toBe(t);
     expect(forks[0].commitment).toBe(forkCommitment(forkSecret, child));
     expect(store.balance(child)).toBe(0);
   });

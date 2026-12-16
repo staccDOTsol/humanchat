@@ -2031,16 +2031,20 @@
 
     var fork = data.fork;
     if (fork) advRow(panel, "Fork", String(fork.status || "") + " " + String(fork.commitment || ""), true);
-    else advRow(panel, "Fork", "Not available");
+    else advRow(panel, "Fork", "Minting");
 
     var stake = Number(data.vouchStake) || 25;
     var standing = Number(data.standing == null ? (data.balance || 0) : data.standing);
     advRow(panel, "Standing", String(standing));
     var power = data.power == null ? Math.max(0, Math.floor(standing / stake)) : Number(data.power);
-    advRow(panel, "Power", String(power) + (power === 1 ? " vouch" : " vouches"));
+    var powerText = String(power) + (power === 1 ? " vouch" : " vouches");
+    if (data.powerBtc != null && isFinite(Number(data.powerBtc))) {
+      powerText += " · " + Number(data.powerBtc).toFixed(8) + " BTC";
+    }
+    advRow(panel, "Power", powerText);
     var powerNote = document.createElement("p");
     powerNote.className = "advanced-note";
-    powerNote.textContent = "Power is how many vouches you can afford: floor(standing / " + String(stake) + ").";
+    powerNote.textContent = "Power is how many vouches you can afford.";
     panel.appendChild(powerNote);
     var standingRank = data.standingRank != null ? data.standingRank : data.rank;
     if (standingRank) {

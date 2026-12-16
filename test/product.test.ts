@@ -349,7 +349,7 @@ describe("standing rank, power and probation forks", () => {
     expect(body.human.power).toBe(2);
   });
 
-  it("backfills a missing fork for a proven human without claiming one for probation", async () => {
+  it("has a minted fork for a probation human and backfills missing probation/proven rows", async () => {
     const { store, raw, founderCodeHash, forkSecret } = await makeStore({ disputeSeconds: 100 });
     const now = Date.UTC(2026, 10, 9, 12, 0, 0);
     const founder = await makeProvenFounder(store, founderCodeHash, now, 100_000);
@@ -357,24 +357,24 @@ describe("standing rank, power and probation forks", () => {
     const v = await makeVouch(store, founder, t, "probation-fork");
     const child = joiner(store, founder, "", v.codeHash, t, { ipPrefix: "10.14.0.0/24" }).humanId;
     expect(store.human(child)!.status).toBe("probation");
-    expect(store.forkFor(child)).toBeNull();
-    expect(store.advancedFor(child, t + 1000).fork).toBeNull();
+    expect(store.forkFor(child)).toEqual({
+      commitment: forkCommitment(forkSecret, child),
+      status: "minted",
+      created: t,
+    });
 
-    // Simulate a legacy proven row with no fork; advancedFor repairs it.
-    store.processDue(t + 100_001);
-    expect(store.human(child)!.status).toBe("proven");
+    // Simulate a legacy probation/proven row with no fork; advancedFor repairs it.
     raw.prepare("DELETE FROM forks WHERE human_id = ?").run(child);
-    const adv = store.advancedFor(child, t + 200_000);
+    const adv = store.advancedFor(child, t + 1000);
     expect(adv.fork).toEqual({ commitment: forkCommitment(forkSecret, child), status: "minted" });
     expect(raw.prepare("SELECT status FROM forks WHERE human_id = ?").get(child)).toEqual({ status: "minted" });
-    expect(raw.prepare("SELECT created FROM forks WHERE human_id = ?").get(child)).toEqual({ created: t + 100_001 });
 
-    // Constructor backfill handles existing proven humans too.
+    // Constructor backfill handles existing probation humans too.
     raw.prepare(
-      `INSERT INTO humans(id, name, status, join_code_hash, ip_prefix, created_at, admitted_at, proven_at)
-       VALUES (?, ?, 'proven', 'old', '', ?, ?, ?)`,
-    ).run("legacy-proven", "Legacy Proven", t - 5000, t - 4000, t - 3000);
-    expect(raw.prepare("SELECT id FROM forks WHERE human_id = ?").all("legacy-proven")).toHaveLength(0);
+      `INSERT INTO humans(id, name, status, join_code_hash, ip_prefix, created_at, admitted_at)
+       VALUES (?, ?, 'probation', 'old', '', ?, ?)`,
+    ).run("legacy-probation", "Legacy Probation", t - 5000, t - 4000);
+    expect(raw.prepare("SELECT id FROM forks WHERE human_id = ?").all("legacy-probation")).toHaveLength(0);
     const reopened = new Store(store.db, {
       disputeSeconds: 100,
       founderCodeHash,
@@ -382,16 +382,16 @@ describe("standing rank, power and probation forks", () => {
       vouchLockDays: 14,
       forkSecret,
     });
-    expect(reopened.forkFor("legacy-proven")).toEqual({
-      commitment: forkCommitment(forkSecret, "legacy-proven"),
+    expect(reopened.forkFor("legacy-probation")).toEqual({
+      commitment: forkCommitment(forkSecret, "legacy-probation"),
       status: "minted",
-      created: t - 3000,
+      created: t - 4000,
     });
 
     // Removed humans stay delisted and are not given a new live fork.
-    store.openDispute(child, null, "test", t + 300_000);
+    store.openDispute(child, null, "test", t + 2000);
     const d = store.openDisputeFor(child)!;
-    store.resolveDispute(d.id, false, t + 300_001);
+    store.resolveDispute(d.id, false, t + 2001);
     expect(store.forkFor(child)!.status).toBe("delisted");
     raw.prepare("DELETE FROM forks WHERE human_id = ?").run(child);
     const reopened2 = new Store(store.db, {
@@ -402,6 +402,6 @@ describe("standing rank, power and probation forks", () => {
       forkSecret,
     });
     expect(reopened2.forkFor(child)).toBeNull();
-    expect(reopened2.advancedFor(child, t + 400_000).fork).toBeNull();
+    expect(reopened2.advancedFor(child, t + 3000).fork).toBeNull();
   });
 });
