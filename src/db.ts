@@ -84,9 +84,22 @@ CREATE TABLE IF NOT EXISTS vouch_codes (
   expires_at INTEGER NOT NULL,
   used_at INTEGER,
   used_by TEXT,
-  lock_state TEXT NOT NULL DEFAULT 'locked'
+  lock_state TEXT NOT NULL DEFAULT 'locked',
+  max_uses INTEGER NOT NULL DEFAULT 1,
+  uses_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_vouch_voucher ON vouch_codes(voucher_id);
+CREATE TABLE IF NOT EXISTS vouch_redemptions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code_hash TEXT NOT NULL,
+  human_id TEXT NOT NULL UNIQUE,
+  voucher_id TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'locked',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vouch_redemptions_code ON vouch_redemptions(code_hash);
+CREATE INDEX IF NOT EXISTS idx_vouch_redemptions_voucher ON vouch_redemptions(voucher_id);
 CREATE TABLE IF NOT EXISTS interviews (
   id TEXT PRIMARY KEY,
   human_id TEXT NOT NULL,
@@ -143,7 +156,9 @@ CREATE TABLE IF NOT EXISTS posts (
   human_id TEXT NOT NULL,
   parent_id INTEGER,
   text TEXT NOT NULL,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  repost_of INTEGER,
+  quote_of INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_posts_created ON posts(created_at, id);
 CREATE INDEX IF NOT EXISTS idx_posts_parent ON posts(parent_id, created_at, id);
@@ -156,6 +171,13 @@ CREATE TABLE IF NOT EXISTS post_parts (
   PRIMARY KEY (post_id, idx)
 );
 CREATE INDEX IF NOT EXISTS idx_post_parts_post ON post_parts(post_id);
+CREATE TABLE IF NOT EXISTS likes (
+  post_id INTEGER NOT NULL,
+  human_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (post_id, human_id)
+);
+CREATE INDEX IF NOT EXISTS idx_likes_post ON likes(post_id);
 CREATE TABLE IF NOT EXISTS room_daily (
   day TEXT NOT NULL,
   room TEXT NOT NULL,

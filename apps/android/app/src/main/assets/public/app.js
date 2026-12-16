@@ -723,9 +723,9 @@
     el("chat-presale").textContent = human.presaleHeld ? "Release spot" : "Hold my spot";
     setDoorsNav(human.status === "proven");
     var vouchBtn = el("chat-vouch");
-    if (human.status !== "proven") {
+    if (human.status !== "proven" && human.status !== "probation") {
       vouchBtn.disabled = true;
-      vouchBtn.title = "Unlocks when proven";
+      vouchBtn.title = "Unlocks when admitted";
     } else if (human.frozen) {
       vouchBtn.disabled = true;
       vouchBtn.title = "Invites are paused";
@@ -1711,12 +1711,16 @@
 
     var fork = data.fork;
     if (fork) advRow(panel, "Fork", String(fork.status || "") + " " + String(fork.commitment || ""), true);
-    else advRow(panel, "Fork", "Pending admission");
+        else advRow(panel, "Fork", "Minting");
 
     advRow(panel, "Balance", String(data.balance));
     var stake = Number(data.vouchStake) || 25;
     var power = data.power == null ? Math.max(0, Math.floor(Number(data.balance || 0) / stake)) : Number(data.power);
-    advRow(panel, "Power", "floor(standing / " + String(stake) + ") = " + String(power));
+    var powerText = String(power) + (power === 1 ? " vouch" : " vouches");
+    if (data.powerBtc != null && isFinite(Number(data.powerBtc))) {
+      powerText += " · " + Number(data.powerBtc).toFixed(8) + " BTC";
+    }
+    advRow(panel, "Power", powerText);
     if (data.rank) {
       advRow(panel, "Rank", "#" + String(data.rank) + " of " + String(data.players || data.rank) + " · rating " + String(data.rating));
     }

@@ -454,3 +454,73 @@ export function rankFeed<T extends RankablePost>(
   decorated.sort(compare);
   return decorated.map(({ post, sortDegree: _sortDegree, ...rest }) => ({ ...post, ...rest }));
 }
+
+export interface TournamentPlayer {
+  id: string;
+  name: string;
+  standing: number;
+  vouchesReceived: number;
+  provenAt: number | null;
+}
+
+export interface TournamentTieBreaks {
+  standing: number;
+  vouchesReceived: number;
+  provenAt: number | null;
+  id: string;
+}
+
+export interface RankedTournamentPlayer extends TournamentPlayer {
+  rank: number;
+  power: number;
+  tieBreaks: TournamentTieBreaks;
+}
+
+/**
+ * Chess-style tournament ordering. Standing is the tournament score; ties are
+ * broken by number of vouches received from proven humans, then earlier
+ * proven time, then stable id.
+ */
+export function compareTournament(a: TournamentPlayer, b: TournamentPlayer): number {
+  if (a.standing !== b.standing) return b.standing - a.standing;
+  if (a.vouchesReceived !== b.vouchesReceived) return b.vouchesReceived - a.vouchesReceived;
+  const ap = a.provenAt === null ? Number.POSITIVE_INFINITY : a.provenAt;
+  const bp = b.provenAt === null ? Number.POSITIVE_INFINITY : b.provenAt;
+  if (ap !== bp) return ap - bp;
+  if (a.id < b.id) return -1;
+  if (a.id > b.id) return 1;
+  return 0;
+}
+
+function sameTournamentKey(a: TournamentPlayer, b: TournamentPlayer): boolean {
+  return a.standing === b.standing &&
+    a.vouchesReceived === b.vouchesReceived &&
+    a.provenAt === b.provenAt &&
+    a.id === b.id;
+}
+
+/**
+ * Rank proven humans with competition ranks: tied entries share a rank only
+ * when every tie-break (including stable id) is equal.
+ */
+export function rankTournament(players: TournamentPlayer[], vouchStake = 25): RankedTournamentPlayer[] {
+  const stake = vouchStake > 0 ? vouchStake : 25;
+  const sorted = [...players].sort(compareTournament);
+  const out: RankedTournamentPlayer[] = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const p = sorted[i];
+    const rank = i > 0 && sameTournamentKey(sorted[i - 1], p) ? out[i - 1].rank : i + 1;
+    out.push({
+      ...p,
+      rank,
+      power: Math.max(0, Math.floor(p.standing / stake)),
+      tieBreaks: {
+        standing: p.standing,
+        vouchesReceived: p.vouchesReceived,
+        provenAt: p.provenAt,
+        id: p.id,
+      },
+    });
+  }
+  return out;
+}

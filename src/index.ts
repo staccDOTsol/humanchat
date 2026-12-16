@@ -106,21 +106,45 @@ interface SessionInfo {
   tokenHash: string;
 }
 
+
+/** QWEN-BTC index is sats per QWEN. Standing is priced as that many QWEN, arb'd to BTC. */
+async function vouchPowerBtc(balance: number): Promise<number | null> {
+  try {
+    const res = await fetch("https://aichat.fyi/graph/exchange.json?view=catalog", {
+      headers: { accept: "application/json" },
+    });
+    if (!res.ok) return null;
+    const data = await res.json() as { markets?: { symbol?: string; index_price?: number }[] };
+    const market = (data.markets ?? []).find((m) => m.symbol === "QWEN-BTC");
+    const satsPer = Number(market?.index_price);
+    if (!Number.isFinite(satsPer) || satsPer <= 0) return null;
+    const amount = Number(balance);
+    if (!Number.isFinite(amount)) return null;
+    return (amount * satsPer) / 100000000;
+  } catch {
+    return null;
+  }
+}
+
 function publicHuman(store: Store, h: Human, session?: SessionInfo | null, now = Date.now()): Record<string, unknown> {
   const active = store.latestActiveInterview(h.id);
   const dispute = h.status === "disputed" ? store.openDisputeFor(h.id) : null;
+  const rankInfo = store.tournamentRank(h.id);
+  const stake = store.cfg.vouchStake > 0 ? store.cfg.vouchStake : 25;
   const out: Record<string, unknown> = {
     id: h.id,
     name: h.name,
     nameEdited: h.name_edited === 1,
     status: h.status,
-    standing: store.chessRating(h.id),
+    standing: store.balance(h.id),
     balance: store.balance(h.id),
     power: store.vouchPower(h.id),
-    vouchStake: 25,
-    rank: store.tournamentRank(h.id).rank,
-    rating: store.chessRating(h.id),
-    players: store.tournamentRank(h.id).players,
+    vouchStake: stake,
+    rank: rankInfo.rank,
+    players: rankInfo.players,
+    vouchesReceived: rankInfo.vouchesReceived,
+    provenAt: rankInfo.provenAt,
+    tieBreaks: rankInfo.tieBreaks,
     freshUntil: session?.freshUntil ?? 0,
     fresh: !!session && session.freshUntil > now,
     presaleHeld: store.presaleHeld(h.id),
@@ -294,6 +318,36 @@ export class Ledger implements DurableObject {
 
     const route = method + " " + path;
     try {
+      const idAction = method === "POST" ? path.match(/^\/api\/(?:posts|feed)\/(\d+)\/(like|repost|quote)$/) : null;
+      if (idAction) {
+        const sess = await this.sessionFrom(request, store, now);
+        if (!sess) return fail("auth", 401);
+        if (sess.human.status !== "probation" && sess.human.status !== "proven") return fail("not_allowed", 403);
+        const postId = Number(idAction[1]);
+        const action = idAction[2];
+        if (action === "like") {
+          const res = store.toggleLike(sess.human.id, postId, now);
+          if (!res.ok) return fail(res.reason, res.reason === "auth" ? 401 : 400);
+          return json({ ok: true, liked: res.liked, likes: res.likes });
+        }
+        let rawParts = body.parts;
+        if (rawParts === undefined && (body.mime !== undefined || body.mimeType !== undefined || body.type !== undefined)) {
+          rawParts = [{ mime: body.mime ?? body.mimeType ?? body.type, content: body.content ?? body.data }];
+        }
+        const res = store.addPost(
+          sess.human.id,
+          body.text,
+          null,
+          now,
+          rawParts,
+          action === "repost" ? { repostOf: postId } : { quoteOf: postId },
+        );
+        if (!res.ok) {
+          const status = res.reason === "rate" ? 429 : res.reason === "auth" ? 401 : 400;
+          return fail(res.reason, status);
+        }
+        return json({ ok: true, post: res.post });
+      }
       switch (route) {
         case "GET /api/me": {
           const sess = await this.sessionFrom(request, store, now);
@@ -303,7 +357,9 @@ export class Ledger implements DurableObject {
         case "GET /api/advanced": {
           const sess = await this.sessionFrom(request, store, now);
           if (!sess) return fail("auth", 401);
-          return json({ ok: true, ...store.advancedFor(sess.human.id, now) });
+          const advanced = store.advancedFor(sess.human.id, now);
+          const powerBtc = await vouchPowerBtc(advanced.balance);
+          return json({ ok: true, ...advanced, powerBtc });
         }
         case "GET /api/feed":
         case "GET /api/posts": {
@@ -311,6 +367,23 @@ export class Ledger implements DurableObject {
           const preset = normalizeFeedPreset(new URL(request.url).searchParams.get("preset"));
           const viewer = sess ? sess.human.id : "";
           return json({ ok: true, posts: store.feed(viewer, 200, now, preset) });
+        }
+        case "GET /api/tournament":
+        case "GET /api/rankings":
+        case "GET /api/ranking": {
+          const table = store.tournament();
+          return json({ ok: true, tournament: table, humans: table });
+        }
+        case "POST /api/like":
+        case "POST /api/likes": {
+          const sess = await this.sessionFrom(request, store, now);
+          if (!sess) return fail("auth", 401);
+          if (sess.human.status !== "probation" && sess.human.status !== "proven") return fail("not_allowed", 403);
+          const postId = body.postId ?? body.post_id ?? body.id;
+          if (!Number.isInteger(postId)) return fail("bad_post", 400);
+          const res = store.toggleLike(sess.human.id, postId, now);
+          if (!res.ok) return fail(res.reason, res.reason === "auth" ? 401 : 400);
+          return json({ ok: true, liked: res.liked, likes: res.likes });
         }
         case "GET /api/chat": {
           const roomRaw = new URL(request.url).searchParams.get("room") || "lounge";
@@ -518,26 +591,12 @@ export class Ledger implements DurableObject {
           if (sess.human.status !== "probation" && sess.human.status !== "proven") return fail("not_allowed", 403);
           const repostOf = body.repostOf ?? body.repost_of ?? null;
           const quoteOf = body.quoteOf ?? body.quote_of ?? null;
-          if (repostOf !== null || quoteOf !== null) {
-            const kind = repostOf !== null ? "repost" : "quote";
-            const target = Number(repostOf !== null ? repostOf : quoteOf);
-            let quoteParts = body.parts;
-            if (quoteParts === undefined && (body.mime !== undefined || body.mimeType !== undefined || body.type !== undefined)) {
-              quoteParts = [{ mime: body.mime ?? body.mimeType ?? body.type, content: body.content ?? body.data }];
-            }
-            const engaged = store.engagePost(sess.human.id, kind, target, body.text, now, quoteParts);
-            if (!engaged.ok) {
-              const status = engaged.reason === "rate" ? 429 : engaged.reason === "auth" ? 401 : 400;
-              return fail(engaged.reason, status);
-            }
-            return json({ ok: true, post: engaged.post });
-          }
           const parent = body.parentId ?? body.parent_id ?? body.replyTo ?? null;
           let rawParts = body.parts;
           if (rawParts === undefined && (body.mime !== undefined || body.mimeType !== undefined || body.type !== undefined)) {
             rawParts = [{ mime: body.mime ?? body.mimeType ?? body.type, content: body.content ?? body.data }];
           }
-          const res = store.addPost(sess.human.id, body.text, parent, now, rawParts);
+          const res = store.addPost(sess.human.id, body.text, parent, now, rawParts, { repostOf, quoteOf });
           if (!res.ok) {
             const status = res.reason === "rate" ? 429 : res.reason === "auth" ? 401 : 400;
             return fail(res.reason, status);
@@ -554,11 +613,15 @@ export class Ledger implements DurableObject {
           const code = randomB64u(16);
           const res = store.createVouch(sess.human.id, sha256HexSync(code), now, uses);
           if (!res.ok) {
-            const status = res.error === "live_code" ? 409 : 403;
+            const status = res.error === "uses" ? 400 : res.error === "live_code" ? 409 : 403;
             return fail(res.error, status);
           }
           await this.schedule(store, now);
-          return json({ ok: true, code, path: "/v/" + code, expiresAt: res.expiresAt, uses: res.uses, power: store.vouchPower(sess.human.id) });
+          return json({
+            ok: true, code, path: "/v/" + code, expiresAt: res.expiresAt, uses: res.uses,
+            power: store.vouchPower(sess.human.id),
+            vouchStake: store.cfg.vouchStake > 0 ? store.cfg.vouchStake : 25,
+          });
         }
         case "POST /api/flag": {
           const sess = await this.sessionFrom(request, store, now);
@@ -1258,6 +1321,8 @@ function harden(res: Response): Response {
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data:",
     "media-src 'self' data: https://fullstacc.fun",
+    "frame-src 'self' data:",
+    "object-src 'self' data:",
     "font-src 'self'",
     "connect-src 'self' ws: wss:",
     "manifest-src 'self'",
