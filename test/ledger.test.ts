@@ -65,7 +65,8 @@ describe("ledger, standing and vouch stake", () => {
     const v1 = await makeVouch(store, f, t, "a");
     expect(store.balance(f)).toBe(975);
     const second = store.createVouch(f, "another-hash", t + 1);
-    expect(second).toEqual({ ok: false, error: "live_code" });
+    expect(second.ok).toBe(true);
+    expect(store.balance(f)).toBe(950);
     store.processDue(t + DAY + 1);
     expect(store.balance(f)).toBe(1000);
     expect(store.validateCodeHash(v1.codeHash, t + DAY + 2)).toBeNull();

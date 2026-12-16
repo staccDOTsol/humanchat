@@ -1570,3 +1570,108 @@ summary:focus-visible,
   width: 100%;
   display: block;
 }
+
+/* Feedback: power, invites, tournament, engagement, parts */
+.who-sub { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.rank-pill {
+  min-height: 22px;
+  padding: 2px 8px;
+  font-size: 0.66rem;
+  color: var(--text);
+  background: var(--panel);
+  border-color: var(--line-strong);
+  font-variant-numeric: tabular-nums;
+}
+.power-score .score-num { font-size: 1.2rem; color: var(--text); }
+.invite-control { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.uses-input {
+  width: 64px;
+  min-width: 52px;
+  min-height: 44px;
+  height: 44px;
+  padding: 0 8px;
+  border-radius: 12px;
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.power-line {
+  margin: 0 2px;
+  color: var(--muted);
+  font-size: 0.74rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.invite-panel-row { align-items: center; flex-wrap: wrap; }
+.invite-panel-row label { color: var(--muted); font-weight: 600; }
+.feed-post-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+  font-size: 0.68rem;
+  color: var(--muted);
+}
+.feed-post-standing { font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+.feed-post-tiebreak { overflow-wrap: anywhere; }
+.feed-post-actions button.liked { color: var(--accent); border-color: var(--accent-line); background: var(--accent-tint); }
+.feed-part-video { display: block; width: 100%; max-width: 100%; max-height: 320px; border-radius: 14px; background: #000; }
+.feed-part-pdf { display: block; width: 100%; height: 360px; max-height: 60vh; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--surface); }
+.feed-part-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  text-decoration: none;
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+.feed-part-file:hover { color: var(--accent); border-color: var(--accent-line); }
+.feed-post-standing, .feed-reply-top .feed-post-standing { white-space: normal; }
+.feed-source {
+  margin: 0;
+  padding: 8px 10px;
+  border-left: 2px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  font-size: 0.86rem;
+}
+.advanced-tournament {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+.tournament-row {
+  padding: 5px 0;
+  font-size: 0.72rem;
+  color: var(--muted);
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+.tournament-row.own { color: var(--accent); }
+.tournament-head { font-weight: 700; color: var(--muted); }
+.feed-attachment-video { width: 96px; max-width: 34vw; height: 44px; object-fit: cover; border-radius: 10px; }
+.feed-attachment-mime { font-size: 0.72rem; color: var(--muted); overflow-wrap: anywhere; }
+@media (max-width: 420px) {
+  .feed-post-actions button { padding: 0 12px; }
+  .chat-head .score-num { font-size: 1.35rem; }
+  .power-score .score-num { font-size: 1rem; }
+}

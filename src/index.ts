@@ -107,6 +107,7 @@ interface SessionInfo {
 }
 
 
+
 /** QWEN-BTC index is sats per QWEN. Standing is priced as that many QWEN, arb'd to BTC. */
 async function vouchPowerBtc(balance: number): Promise<number | null> {
   try {
@@ -606,7 +607,7 @@ export class Ledger implements DurableObject {
         case "POST /api/vouch": {
           const sess = await this.sessionFrom(request, store, now);
           if (!sess) return fail("auth", 401);
-          if (sess.human.status !== "proven") return fail("proven_only", 403);
+          if (sess.human.status !== "proven" && sess.human.status !== "probation") return fail("proven_only", 403);
           const rawUses = body.uses;
           const uses = rawUses === undefined || rawUses === null || rawUses === "" ? 1 : Number(rawUses);
           if (!Number.isInteger(uses) || uses < 1 || uses > 1000000) return fail("uses", 400);

@@ -423,16 +423,7 @@ export class Store {
         "radio", "FullStacc Radio", "proven", "radio", "", now, now, now,
       );
     }
-    const msg = this.db.all<{ id: number }>(
-      "SELECT id FROM messages WHERE room = ? AND human_id = ? AND text = ? LIMIT 1",
-      "lounge", "radio", stream,
-    )[0];
-    if (!msg) {
-      this.db.run(
-        "INSERT INTO messages(room, human_id, name, text, created_at) VALUES (?, ?, ?, ?, ?)",
-        "lounge", "radio", "FullStacc Radio", stream, now,
-      );
-    }
+    // FullStacc Radio is seeded as the first post in the feed only.
     const post = this.db.all<{ id: number }>(
       "SELECT id FROM posts WHERE human_id = ? AND text = ? AND parent_id IS NULL LIMIT 1",
       "radio", stream,
@@ -866,7 +857,7 @@ export class Store {
       if (!h.granted) this.db.run("UPDATE humans SET granted = 1 WHERE id = ?", humanId);
       const commitment = forkCommitment(this.cfg.forkSecret, humanId);
       this.db.run(
-        "INSERT INTO forks(human_id, commitment, status, created) VALUES (?, ?, 'minted', ?)",
+        "INSERT OR IGNORE INTO forks(human_id, commitment, status, created) VALUES (?, ?, 'minted', ?)",
         humanId, commitment, now,
       );
       this.db.run("INSERT OR IGNORE INTO meat(human_id, day, created_at) VALUES (?, ?, ?)", humanId, utcDay(now), now);
