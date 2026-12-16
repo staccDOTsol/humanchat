@@ -16,7 +16,8 @@ describe("forks, outbox and public fork list", () => {
     raw.exec("CREATE TRIGGER fail_fork BEFORE INSERT ON forks BEGIN SELECT RAISE(ABORT, 'fork_fail'); END");
     expect(() => store.processDue(t + 100_001)).toThrow();
     expect(store.human(child)!.status).toBe("probation");
-    expect(store.forkFor(child)).toBeNull();
+    const forkCount = raw.prepare("SELECT COUNT(*) AS n FROM forks WHERE human_id = ?").get(child) as { n: number };
+    expect(forkCount.n).toBe(0);
     expect(store.balance(child)).toBe(0);
     raw.exec("DROP TRIGGER fail_fork");
 
